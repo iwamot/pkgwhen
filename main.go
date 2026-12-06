@@ -281,7 +281,8 @@ func fromList(rs []release.Release, packageExists bool, v string) (release.Relea
 func list(s spec.Spec, token string) ([]release.Release, bool, error) {
 	switch s.Registry {
 	case "pypi":
-		return pypi.List(s.Name)
+		rs, _, found, err := pypi.List(s.Name)
+		return rs, found, err
 	case "npm":
 		return npm.List(s.Name)
 	default:
@@ -290,39 +291,44 @@ func list(s spec.Spec, token string) ([]release.Release, bool, error) {
 }
 
 // one fetches the version named in s, and says which half is missing when it
-// is not there. PyPI and GitHub answer a missing version and a missing
-// package with the same 404, so they read the list on that path only; that
-// list is returned as others, because the message names the latest version
-// that does exist and nothing else prints it.
-func one(s spec.Spec, token string) (r release.Release, kind lookup, others []release.Release, err error) {
+// is not there. PyPI and npm are read whole, so the version is looked up in
+// the list. GitHub answers a missing version and a missing repository with
+// the same 404, so it reads the list on that path only. The list is
+// returned as others, because the message names the latest version that
+// does exist and nothing else prints it. archived is true only for a
+// missing version of a PyPI project that is archived, which can never get
+// that version until it is unarchived.
+func one(s spec.Spec, token string) (r release.Release, kind lookup, others []release.Release, archived bool, err error) {
 	switch s.Registry {
 	case "pypi":
-		r, found, err := pypi.One(s.Name, s.Version)
-		if err != nil || found {
-			return r, lookupFound, nil, err
-		}
-		rs, exists, err := pypi.List(s.Name)
+		rs, archived, found, err := pypi.List(s.Name)
 		if err != nil {
-			return release.Release{}, lookupFound, nil, err
+			return release.Release{}, lookupFound, nil, false, err
 		}
-		r, kind, others = fromList(rs, exists, s.Version)
-		return r, kind, others, nil
+		if !found {
+			return release.Release{}, lookupNoPackage, nil, false, nil
+		}
+		// PEP 440 equality, so that 2.32 finds 2.32.0.
+		if r, ok := pypi.Find(rs, s.Version); ok {
+			return r, lookupFound, nil, false, nil
+		}
+		return release.Release{}, lookupNoVersion, rs, archived, nil
 	case "npm":
 		rs, found, err := npm.List(s.Name)
 		if err != nil {
-			return release.Release{}, lookupFound, nil, err
+			return release.Release{}, lookupFound, nil, false, err
 		}
 		if !found {
-			return release.Release{}, lookupNoPackage, nil, nil
+			return release.Release{}, lookupNoPackage, nil, false, nil
 		}
 		if r, ok := release.Find(rs, s.Version); ok {
-			return r, lookupFound, nil, nil
+			return r, lookupFound, nil, false, nil
 		}
-		return release.Release{}, lookupNoVersion, rs, nil
+		return release.Release{}, lookupNoVersion, rs, false, nil
 	default:
 		r, found, err := github.One(s.Name, s.Version, token)
 		if err != nil || found {
-			return r, lookupFound, nil, err
+			return r, lookupFound, nil, false, err
 		}
 		// The first page answers both questions: whether the repository is
 		// visible at all, and which release is the newest. Only the first,
@@ -332,10 +338,10 @@ func one(s spec.Spec, token string) (r release.Release, kind lookup, others []re
 		// late from an old draft can sit on a later page and go unnamed.
 		rs, exists, err := github.FirstPage(s.Name, token)
 		if err != nil {
-			return release.Release{}, lookupFound, nil, err
+			return release.Release{}, lookupFound, nil, false, err
 		}
 		r, kind, others = fromList(rs, exists, s.Version)
-		return r, kind, others, nil
+		return r, kind, others, false, nil
 	}
 }
 
@@ -481,12 +487,11 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		token = github.Token()
 	}
 	if a.spec.Version != "" {
-		r, kind, others, err := one(a.spec, token)
+		r, kind, others, archived, err := one(a.spec, token)
 		if err != nil {
 			fmt.Fprintf(stderr, "pkgwhen: %s: %v\n", a.spec, err)
 			return exitRegistry
 		}
-		archived := kind == lookupNoVersion && a.spec.Registry == "pypi" && pypi.Archived(a.spec.Name)
 		return emit(oneOutcome(a, r, kind, others, now, token != "", archived), stdout, stderr)
 	}
 
