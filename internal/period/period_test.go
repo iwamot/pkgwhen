@@ -1,52 +1,69 @@
 package period
 
 import (
+	"math"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestParse(t *testing.T) {
-	tests := []struct {
-		in      string
-		want    time.Duration
-		wantErr string
-	}{
-		{"36h", 36 * time.Hour, ""},
-		{"1d", 24 * time.Hour, ""},
-		{"2w", 14 * 24 * time.Hour, ""},
-		{"0d", 0, ""},
-		{"1m", 0, "minutes or months"},
-		{"1s", 0, `unknown unit "s"`},
-		{"1", 0, "want a count"},
-		{"", 0, "want a count"},
-		{"d", 0, "want a count"},
-		{"-1d", 0, "want a count"},
-		{"+1d", 0, "want a count"},
-		{"1.5d", 0, "want a count"},
-		{"106751d", 106751 * 24 * time.Hour, ""},
-		{"106752d", 0, "want a count"},
-		{"15250w", 15250 * 7 * 24 * time.Hour, ""},
-		{"15251w", 0, "want a count"},
-		{"2562047h", 2562047 * time.Hour, ""},
-		{"2562048h", 0, "want a count"},
-		{"99999999999999999999d", 0, "want a count"},
+// Counts written every way a count might be: around the largest each unit
+// takes, past what an int64 holds, signed, fractional, padded, empty.
+var counts = []string{
+	"0", "1", "01", "36", "106751", "106752", "15250", "15251", "2562047", "2562048",
+	"9223372036854775807", "99999999999999999999",
+	"-1", "+1", "-0", "1.5", "1e3", " 1", "1 ", "1_0", "0x1", "",
+}
+
+var units = map[string]time.Duration{"h": time.Hour, "d": 24 * time.Hour, "w": 7 * 24 * time.Hour}
+
+// count reads a count as ASCII digits alone, or reports that it is not one.
+func count(s string) (*big.Int, bool) {
+	if s == "" || strings.Trim(s, "0123456789") != "" {
+		return nil, false
 	}
-	for _, tt := range tests {
-		t.Run(tt.in, func(t *testing.T) {
-			got, err := Parse(tt.in)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("Parse err = %v, want containing %q", err, tt.wantErr)
+	n, _ := new(big.Int).SetString(s, 10)
+	return n, true
+}
+
+func TestParseReadsACountOfHoursDaysOrWeeks(t *testing.T) {
+	for _, c := range counts {
+		for _, unit := range []string{"h", "d", "w", "m", "s", "H", "D"} {
+			s := c + unit
+			got, err := Parse(s)
+			per, known := units[unit]
+			n, isCount := count(c)
+			var want string
+			switch {
+			case len(s) < 2:
+				want = "want a count"
+			case unit == "m":
+				want = "minutes or months"
+			case !known:
+				want = `unknown unit "` + unit + `"`
+			case !isCount:
+				want = "want a count"
+			default:
+				total := new(big.Int).Mul(n, big.NewInt(int64(per)))
+				if total.Cmp(big.NewInt(math.MaxInt64)) > 0 {
+					want = "want a count"
+					break
 				}
-				return
+				if err != nil || got != time.Duration(total.Int64()) {
+					t.Errorf("Parse(%q) = %v, %v; want %v", s, got, err, time.Duration(total.Int64()))
+				}
+				continue
 			}
-			if err != nil {
-				t.Fatalf("Parse err = %v", err)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("Parse(%q) = %v, %v; want an error containing %q", s, got, err, want)
 			}
-			if got != tt.want {
-				t.Errorf("Parse = %v, want %v", got, tt.want)
-			}
-		})
+		}
+	}
+	// Too short to hold a count and a unit.
+	for _, s := range []string{"", "1", "d"} {
+		if _, err := Parse(s); err == nil || !strings.Contains(err.Error(), "want a count") {
+			t.Errorf("Parse(%q) err = %v", s, err)
+		}
 	}
 }

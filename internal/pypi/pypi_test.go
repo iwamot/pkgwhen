@@ -1,6 +1,7 @@
 package pypi
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -35,47 +36,87 @@ func TestDecodeIndexArchived(t *testing.T) {
 	}
 }
 
-func TestFileVersion(t *testing.T) {
-	tests := []struct {
-		project, filename string
-		want              string // "" when uv does not count the file
-	}{
-		{"requests", "requests-2.32.0-py3-none-any.whl", "2.32.0"},
-		{"requests", "requests-2.32.0-1-py3-none-any.whl", "2.32.0"},
-		{"requests", "requests-2.32.0-1-py3-none-any-x86_64_v3.whl", "2.32.0"},
-		{"pyyaml", "PyYAML-6.0-cp311-cp311-win_amd64.whl", "6.0"},
-		{"zope-interface", "zope.interface-7.0-cp312-cp312-win_amd64.whl", "7.0"},
-		{"requests", "requests-2.32.0-py3-none.whl", ""},
-		{"requests", "requests-2.32.0-1-py3-none-any-v3-extra.whl", ""},
-		{"requests", "urllib3-2.0-py3-none-any.whl", ""},
-		{"requests", "requests-2.32.0.tar.gz", "2.32.0"},
-		{"requests", "requests-2.32.0.TAR.gz", "2.32.0"},
-		{"requests", "requests-2.32.0.tar.bz2", "2.32.0"},
-		{"requests", "requests-2.32.0.tar.xz", "2.32.0"},
-		{"requests", "requests-2.32.0.tar.lz", "2.32.0"},
-		{"requests", "requests-2.32.0.tar.lzma", "2.32.0"},
-		{"requests", "requests-2.32.0.tar.zst", "2.32.0"},
-		{"requests", "requests-2.32.0.zip", "2.32.0"},
-		{"requests", "requests-2.32.0.tar", "2.32.0"},
-		{"requests", "requests-2.32.0.tgz", "2.32.0"},
-		{"requests", "requests-2.32.0.tbz", "2.32.0"},
-		{"requests", "requests-2.32.0.txz", "2.32.0"},
-		{"requests", "requests-2.32.0.tlz", "2.32.0"},
-		{"pyyaml", "PyYAML-3.10.tar.gz", "3.10"},
-		{"docutils", "docutils-0.15.1-post1.tar.gz", "0.15.1-post1"},
-		{"requests", "requests-2.32.0.gz", ""},
-		{"requests", "requests-2.32.0.ZIP", ""},
-		{"requests", "requests-2.32.0-py2.7.egg", ""},
-		{"numpy", "numpy-1.3.0.win32-py2.5.exe", ""},
-		{"requests", "requests.tar.gz", ""},
-		{"requests", "requests-.tar.gz", ""},
-		{"requests", "requestz-2.32.0.tar.gz", ""},
-		{"foo", "foobar-1.0.tar.gz", ""},
+// The ways a file may spell a project's name, with whether uv takes it for
+// the project in a wheel's name and in a source distribution's. A wheel's
+// fields are split at dashes, so a dash in the name splits it.
+var nameSpellings = []struct {
+	project, spelling string
+	wheel, sdist      bool
+}{
+	{"requests", "requests", true, true},
+	{"requests", "Requests", true, true},
+	{"requests", "REQUESTS", true, true},
+	{"requests", "requestz", false, false},
+	{"requests", "request", false, false},
+	{"pyyaml", "PyYAML", true, true},
+	{"zope-interface", "zope.interface", true, true},
+	{"zope-interface", "zope_interface", true, true},
+	{"zope-interface", "Zope_Interface", true, true},
+	{"zope-interface", "zope-interface", false, true},
+	{"zope-interface", "zopeinterface", false, false},
+	{"foo", "foobar", false, false},
+}
+
+// Versions as files write them. A wheel's version holds no dash.
+var (
+	fileVersions  = []string{"2.32.0", "6.0", "3.10", "1.0rc1", "2004d"}
+	sdistVersions = []string{"0.15.1-post1", "1-2-3"}
+)
+
+// What follows the version in a wheel's name: the build tag and the
+// variant are optional, and the three tags are not.
+var wheelTails = []struct {
+	tail string
+	ok   bool
+}{
+	{"-py3-none-any.whl", true},
+	{"-1-py3-none-any.whl", true},
+	{"-1-py3-none-any-x86_64_v3.whl", true},
+	{"-cp311-cp311-win_amd64.whl", true},
+	{"-py3-none.whl", false},
+	{"-1-py3-none-any-v3-extra.whl", false},
+}
+
+// The extensions a source distribution may have, with whether uv reads it.
+// The .tar of a compressed tarball is read in any case; the rest is not.
+var sdistTails = []struct {
+	tail string
+	ok   bool
+}{
+	{".tar.gz", true}, {".tar.bz2", true}, {".tar.xz", true}, {".tar.lz", true},
+	{".tar.lzma", true}, {".tar.zst", true}, {".zip", true}, {".tar", true},
+	{".tgz", true}, {".tbz", true}, {".txz", true}, {".tlz", true},
+	{".TAR.gz", true}, {".Tar.xz", true},
+	{".gz", false}, {".ZIP", false}, {".tar.GZ", false}, {".TGZ", false},
+	{"-py2.7.egg", false}, {".win32-py2.5.exe", false},
+}
+
+func TestFileVersionReadsTheVersionOfTheFilesUvCounts(t *testing.T) {
+	check := func(filename, project, version string, ok bool) {
+		t.Helper()
+		want := ""
+		if ok {
+			want = version
+		}
+		got, gotOK := fileVersion(filename, project)
+		if got != want || gotOK != ok {
+			t.Errorf("fileVersion(%q, %q) = %q, %v; want %q, %v", filename, project, got, gotOK, want, ok)
+		}
 	}
-	for _, tt := range tests {
-		got, ok := fileVersion(tt.filename, tt.project)
-		if got != tt.want || ok != (tt.want != "") {
-			t.Errorf("fileVersion(%q, %q) = %q, %v; want %q", tt.filename, tt.project, got, ok, tt.want)
+	for _, n := range nameSpellings {
+		for _, v := range fileVersions {
+			for _, w := range wheelTails {
+				check(n.spelling+"-"+v+w.tail, n.project, v, n.wheel && w.ok)
+			}
+		}
+		for _, v := range append(fileVersions, sdistVersions...) {
+			for _, s := range sdistTails {
+				check(n.spelling+"-"+v+s.tail, n.project, v, n.sdist && s.ok)
+			}
+		}
+		// A source distribution with no version is not one uv counts.
+		for _, s := range []string{".tar.gz", "-.tar.gz", "-.zip"} {
+			check(n.spelling+s, n.project, "", false)
 		}
 	}
 }
@@ -109,13 +150,8 @@ func TestDecodeIndex(t *testing.T) {
 		{Version: "0.15.post1", Published: time.Date(2019, 2, 1, 0, 0, 0, 0, time.UTC)},
 		{Version: "0.15", Published: time.Date(2019, 1, 1, 0, 0, 0, 0, time.UTC)},
 	}
-	if len(got) != len(want) {
-		t.Fatalf("DecodeIndex = %+v", got)
-	}
-	for i := range want {
-		if !got[i].Published.Equal(want[i].Published) || got[i].Version != want[i].Version || got[i].Yanked != want[i].Yanked || got[i].Prerelease != want[i].Prerelease {
-			t.Errorf("release %d = %+v, want %+v", i, got[i], want[i])
-		}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("DecodeIndex = %+v, want %+v", got, want)
 	}
 }
 

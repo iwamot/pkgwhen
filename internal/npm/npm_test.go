@@ -1,6 +1,7 @@
 package npm
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -53,13 +54,8 @@ func TestDecode(t *testing.T) {
 		{Version: "0.2.0", Published: time.Date(2020, 2, 1, 0, 0, 0, 0, time.UTC)},
 		{Version: "0.1.0", Published: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Deprecated: true},
 	}
-	if len(got) != len(want) {
-		t.Fatalf("Decode = %+v", got)
-	}
-	for i := range want {
-		if !got[i].Published.Equal(want[i].Published) || got[i].Version != want[i].Version || got[i].Deprecated != want[i].Deprecated || got[i].Prerelease != want[i].Prerelease {
-			t.Errorf("release %d = %+v, want %+v", i, got[i], want[i])
-		}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Decode = %+v, want %+v", got, want)
 	}
 }
 

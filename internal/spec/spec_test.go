@@ -5,45 +5,56 @@ import (
 	"testing"
 )
 
-func TestParse(t *testing.T) {
-	tests := []struct {
-		arg     string
-		want    Spec
-		wantErr string
-	}{
-		{"pypi:openai-agents", Spec{"pypi", "openai-agents", ""}, ""},
-		{"pypi:openai-agents@0.21.0", Spec{"pypi", "openai-agents", "0.21.0"}, ""},
-		{"npm:fastq@1.20.3", Spec{"npm", "fastq", "1.20.3"}, ""},
-		{"npm:@types/node", Spec{"npm", "@types/node", ""}, ""},
-		{"npm:@types/node@22.0.0", Spec{"npm", "@types/node", "22.0.0"}, ""},
-		{"github-releases:aubepkg/aube", Spec{"github-releases", "aubepkg/aube", ""}, ""},
-		{"github-releases:aubepkg/aube@v2.2.12", Spec{"github-releases", "aubepkg/aube", "v2.2.12"}, ""},
-		{"openai-agents", Spec{}, "want REGISTRY:NAME"},
-		{":openai-agents", Spec{}, "want REGISTRY:NAME"},
-		{"cargo:serde", Spec{}, `unknown registry "cargo"`},
-		{"pypi:", Spec{}, "no package name"},
-		{"pypi:openai-agents@", Spec{}, "nothing after @"},
-		{"github-releases:aube", Spec{}, "wants OWNER/REPO"},
-		{"github-releases:/aube", Spec{}, "wants OWNER/REPO"},
-		{"github-releases:jdx/", Spec{}, "wants OWNER/REPO"},
-		{"github-releases:aubepkg/aube/extra", Spec{}, "wants OWNER/REPO"},
+// Names each registry takes, and versions, which may hold anything but an
+// @ and may be left out.
+var (
+	specNames = map[string][]string{
+		"pypi":            {"openai-agents", "a", "a/b"},
+		"npm":             {"fastq", "@types/node", "a.b-c_d"},
+		"github-releases": {"aubepkg/aube", "a/b"},
 	}
-	for _, tt := range tests {
-		t.Run(tt.arg, func(t *testing.T) {
-			got, err := Parse(tt.arg)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("Parse err = %v, want containing %q", err, tt.wantErr)
+	specVersions = []string{"", "0.21.0", "v2.2.12", "1.0.0-beta.1", "latest", ":"}
+)
+
+func TestParseReadsBackWhatStringWrites(t *testing.T) {
+	for registry, names := range specNames {
+		for _, name := range names {
+			for _, version := range specVersions {
+				s := Spec{registry, name, version}
+				got, err := Parse(s.String())
+				if err != nil || got != s {
+					t.Errorf("Parse(%q) = %#v, %v; want %#v", s.String(), got, err, s)
 				}
-				return
 			}
-			if err != nil {
-				t.Fatalf("Parse err = %v", err)
-			}
-			if got != tt.want {
-				t.Errorf("Parse = %#v, want %#v", got, tt.want)
-			}
-		})
+		}
+	}
+}
+
+func TestParseRefusesWhatItCannotRead(t *testing.T) {
+	cases := map[string]string{
+		"openai-agents":  "want REGISTRY:NAME",
+		"":               "want REGISTRY:NAME",
+		":openai-agents": "want REGISTRY:NAME",
+		"cargo:serde":    `unknown registry "cargo"`,
+		"PyPI:requests":  `unknown registry "PyPI"`,
+		"npm :fastq":     `unknown registry "npm "`,
+		" pypi:requests": `unknown registry " pypi"`,
+	}
+	// Each registry, with nothing after the @ of a version, or no name.
+	for registry := range specNames {
+		cases[registry+":"] = "no package name"
+		cases[registry+":a/b@"] = "nothing after @"
+	}
+	// A GitHub name is one owner and one repo, both there.
+	for _, name := range []string{"aube", "/aube", "jdx/", "aubepkg/aube/extra", "/", "a//b"} {
+		for _, version := range []string{"", "@v1"} {
+			cases["github-releases:"+name+version] = "wants OWNER/REPO"
+		}
+	}
+	for arg, want := range cases {
+		if got, err := Parse(arg); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Parse(%q) = %#v, %v; want an error containing %q", arg, got, err, want)
+		}
 	}
 }
 
