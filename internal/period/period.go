@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -38,11 +37,9 @@ func Parse(s string) (time.Duration, error) {
 	default:
 		return 0, fmt.Errorf("%q: unknown unit %q; use h, d, or w", s, unit)
 	}
-	if strings.HasPrefix(digits, "-") || strings.HasPrefix(digits, "+") {
-		return 0, fmt.Errorf("%q: want a count and a unit, such as 36h, 1d, or 2w", s)
-	}
-	n, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil || n > int64(math.MaxInt64/per) {
+	// ParseUint takes no sign, so a count is digits alone.
+	n, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil || n > uint64(math.MaxInt64/per) {
 		return 0, fmt.Errorf("%q: want a count and a unit, such as 36h, 1d, or 2w", s)
 	}
 	return time.Duration(n) * per, nil

@@ -4,9 +4,10 @@
 package release
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -164,11 +165,8 @@ func NoVersions(registry string) string {
 // Sort orders newest first. Versions published at the same instant are
 // ordered by version string, descending, so the output is stable.
 func Sort(rs []Release) {
-	sort.SliceStable(rs, func(i, j int) bool {
-		if !rs[i].Published.Equal(rs[j].Published) {
-			return rs[i].Published.After(rs[j].Published)
-		}
-		return rs[i].Version > rs[j].Version
+	slices.SortStableFunc(rs, func(a, b Release) int {
+		return cmp.Or(b.Published.Compare(a.Published), cmp.Compare(b.Version, a.Version))
 	})
 }
 
@@ -201,23 +199,20 @@ func Age(now, t time.Time) string {
 // Find is the release whose version is v, spelled exactly as the registry
 // spells it. ok is false when there is none.
 func Find(rs []Release, v string) (r Release, ok bool) {
-	for _, c := range rs {
-		if c.Version == v {
-			return c, true
-		}
+	i := slices.IndexFunc(rs, func(c Release) bool { return c.Version == v })
+	if i < 0 {
+		return Release{}, false
 	}
-	return Release{}, false
+	return rs[i], true
 }
 
 // Latest is the release published most recently. ok is false for an empty
 // list, which is what a package with no usable versions comes back as.
 func Latest(rs []Release) (r Release, ok bool) {
-	for _, c := range rs {
-		if !ok || c.Published.After(r.Published) {
-			r, ok = c, true
-		}
+	if len(rs) == 0 {
+		return Release{}, false
 	}
-	return r, ok
+	return slices.MaxFunc(rs, func(a, b Release) int { return a.Published.Compare(b.Published) }), true
 }
 
 // Describe names one release for a message that has no table under it: the
