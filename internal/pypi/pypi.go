@@ -12,7 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,7 +142,8 @@ type versionTable []parsed
 
 // find is where v sits in the table, which holds it.
 func (t versionTable) find(v pep440.Version) int {
-	return sort.Search(len(t), func(i int) bool { return t[i].version.Compare(v) >= 0 })
+	i, _ := slices.BinarySearchFunc(t, v, func(p parsed, v pep440.Version) int { return p.version.Compare(v) })
+	return i
 }
 
 // newVersionTable keeps the first spelling of each version, so a version
@@ -156,14 +157,8 @@ func newVersionTable(labels []string) versionTable {
 		}
 		t = append(t, parsed{v, l})
 	}
-	sort.SliceStable(t, func(i, j int) bool { return t[i].version.LessThan(t[j].version) })
-	out := t[:0]
-	for _, p := range t {
-		if len(out) == 0 || !out[len(out)-1].version.Equal(p.version) {
-			out = append(out, p)
-		}
-	}
-	return out
+	slices.SortStableFunc(t, func(a, b parsed) int { return a.version.Compare(b.version) })
+	return slices.CompactFunc(t, func(a, b parsed) bool { return a.version.Equal(b.version) })
 }
 
 // DecodeIndex turns the project's Simple Index document into releases.

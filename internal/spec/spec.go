@@ -3,6 +3,7 @@ package spec
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -32,13 +33,7 @@ func Parse(arg string) (Spec, error) {
 	if !ok || registry == "" {
 		return Spec{}, fmt.Errorf("%q: want REGISTRY:NAME[@VERSION], where REGISTRY is %s", arg, strings.Join(Registries, ", "))
 	}
-	known := false
-	for _, r := range Registries {
-		if r == registry {
-			known = true
-		}
-	}
-	if !known {
+	if !slices.Contains(Registries, registry) {
 		return Spec{}, fmt.Errorf("unknown registry %q: want %s", registry, strings.Join(Registries, ", "))
 	}
 	s := Spec{Registry: registry, Name: rest}
