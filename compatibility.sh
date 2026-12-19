@@ -13,4 +13,4 @@ trap 'rm -rf "$TMP"' EXIT
 
 GOBIN="$TMP" go install ./...
 "$TMP/pkgwhen" --version
-"$TMP/pkgwhen" --help | grep -q '^Usage:'
+grep -q '^Usage:' <<<"$("$TMP/pkgwhen" --help)"
