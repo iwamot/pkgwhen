@@ -209,14 +209,6 @@ From 1.0, a script can rely on the following within a major version. The wording
 | Side effects | None: nothing is cached or written. A GitHub token is taken from `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`. |
 | Platforms | Prebuilt for Linux, macOS, and Windows on amd64 and arm64. `go install` works on the oldest Go release still supported upstream. |
 
-## Out of scope
-
-- Sorting by version number. The question here is when, and the registries already order by version.
-- Other registries. Go, Cargo, and the rest can be added when a use for them turns up; the shape is one small package per registry.
-- Aggregators such as deps.dev. They lag the registries by minutes and miss yanks, which is exactly where a publish date matters.
-- Waiting. Exit 1 and a shell loop cover it without a flag.
-- Installing anything. `pkgwhen` only reads.
-
 ## License
 
 MIT
