@@ -1,70 +1,116 @@
 package fetch
 
 import (
+	"fmt"
+	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestNextLink(t *testing.T) {
-	tests := []struct {
-		header, want string
-	}{
-		{"", ""},
-		{`<https://api.github.com/repositories/1/releases?per_page=100&page=2>; rel="next", <https://api.github.com/repositories/1/releases?per_page=100&page=5>; rel="last"`, "https://api.github.com/repositories/1/releases?per_page=100&page=2"},
-		{`<https://api.github.com/repositories/1/releases?per_page=100&page=1>; rel="prev", <https://api.github.com/repositories/1/releases?per_page=100&page=1>; rel="first"`, ""},
+// The next page is found wherever it stands among the links of a header, and
+// a header that has none, or that is not there, gives none.
+func TestNextLinkFindsTheNextPageAmongTheLinks(t *testing.T) {
+	rels := []string{"prev", "next", "last", "first"}
+	page := func(rel string) string {
+		return "https://api.github.com/repositories/1/releases?per_page=100&page=" + strconv.Itoa(1+slices.Index(rels, rel))
 	}
-	for _, tt := range tests {
-		if got := NextLink(tt.header); got != tt.want {
-			t.Errorf("NextLink(%q) = %q, want %q", tt.header, got, tt.want)
+	headers := [][]string{nil}
+	for range len(rels) {
+		for _, h := range slices.Clone(headers) {
+			for _, rel := range rels {
+				if !slices.Contains(h, rel) {
+					headers = append(headers, append(slices.Clone(h), rel))
+				}
+			}
+		}
+	}
+	for _, h := range headers {
+		for _, space := range []string{" ", ""} {
+			var links []string
+			for _, rel := range h {
+				links = append(links, "<"+page(rel)+">;"+space+`rel="`+rel+`"`)
+			}
+			header, want := strings.Join(links, ", "), ""
+			if slices.Contains(h, "next") {
+				want = page("next")
+			}
+			if got := NextLink(header); got != want {
+				t.Errorf("NextLink(%q) = %q, want %q", header, got, want)
+			}
 		}
 	}
 }
 
-func TestRateLimited(t *testing.T) {
-	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	epoch := func(d time.Duration) string { return strconv.FormatInt(now.Add(d).Unix(), 10) }
-	tests := []struct {
-		name string
-		resp Response
-		want string
-	}{
-		{"retry-after wins over the reset", Response{RetryAfter: "30", RateLimitRemaining: "0", RateLimitReset: epoch(12 * time.Minute)}, "rate limited; retry after 30s"},
-		{"the hourly reset", Response{RateLimitRemaining: "0", RateLimitReset: epoch(12 * time.Minute)}, "rate limited for 12m"},
-		{"a reset under a minute", Response{RateLimitRemaining: "0", RateLimitReset: epoch(30 * time.Second)}, "rate limited for 30s"},
-		{"no headers", Response{}, "rate limited; wait at least a minute"},
-		{"a reset that has passed", Response{RateLimitRemaining: "0", RateLimitReset: epoch(-time.Minute)}, "rate limited; wait at least a minute"},
-		{"a reset that does not parse", Response{RateLimitRemaining: "0", RateLimitReset: "soon"}, "rate limited; wait at least a minute"},
-		{"a retry-after that does not parse", Response{RetryAfter: "Wed, 21 Oct 2026 07:28:00 GMT"}, "rate limited; wait at least a minute"},
-		{"a retry-after of zero", Response{RetryAfter: "0"}, "rate limited; wait at least a minute"},
-		{"remaining that is not zero", Response{RateLimitRemaining: "12", RateLimitReset: epoch(12 * time.Minute)}, "rate limited; wait at least a minute"},
+var now = time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+
+// limitHeaders are the values each of the three headers may have, with the
+// wait they stand for, or none when they do not say one.
+var (
+	retryAfters = []struct{ header, wait string }{
+		{"", ""}, {"30", "30s"}, {" 1 ", "1s"}, {"3600", "3600s"},
+		{"0", ""}, {"-5", ""}, {"Wed, 21 Oct 2026 07:28:00 GMT", ""},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := RateLimited(tt.resp, now); got != tt.want {
-				t.Errorf("RateLimited = %q, want %q", got, tt.want)
+	remainings = []string{"0", "", "12", "00"}
+	resets     = []struct {
+		in  time.Duration
+		age string // none for a reset that is not to come
+	}{
+		{12 * time.Minute, "12m"}, {30 * time.Second, "30s"}, {time.Second, "1s"}, {2 * time.Hour, "2h"},
+		{0, ""}, {-time.Minute, ""},
+	}
+)
+
+func responses(status int) (out []Response, waits []string) {
+	for _, after := range retryAfters {
+		for _, remaining := range remainings {
+			for _, reset := range resets {
+				for _, header := range []string{strconv.FormatInt(now.Add(reset.in).Unix(), 10), "soon", ""} {
+					wait := "; wait at least a minute"
+					switch {
+					case after.wait != "":
+						wait = "; retry after " + after.wait
+					case remaining == "0" && reset.age != "" && header != "soon" && header != "":
+						wait = " for " + reset.age
+					}
+					out = append(out, Response{Status: status, RetryAfter: after.header, RateLimitRemaining: remaining, RateLimitReset: header})
+					waits = append(waits, wait)
+				}
 			}
-		})
+		}
+	}
+	return out, waits
+}
+
+// The wait is the one Retry-After gives, else the time to a reset that is
+// still to come when nothing remains, else a minute.
+func TestRateLimitedSaysTheWaitTheHeadersGive(t *testing.T) {
+	resps, waits := responses(http.StatusForbidden)
+	for i, resp := range resps {
+		if got, want := RateLimited(resp, now), "rate limited"+waits[i]; got != want {
+			t.Errorf("RateLimited(%+v) = %q, want %q", resp, got, want)
+		}
 	}
 }
 
-func TestStatusError(t *testing.T) {
-	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	tests := []struct {
-		name string
-		resp Response
-		want string
-	}{
-		{"too many requests carries the wait", Response{Status: 429, RetryAfter: "30"}, "rate limited; retry after 30s"},
-		{"a server error is worth another call", Response{Status: 500}, "HTTP 500; the registry is failing, retry later"},
-		{"a gateway error too", Response{Status: 503}, "HTTP 503; the registry is failing, retry later"},
-		{"anything else is a refusal", Response{Status: 451}, "unexpected HTTP 451; retry once, and if it persists the registry is rejecting the request"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := StatusError(tt.resp, now).Error(); got != tt.want {
-				t.Errorf("StatusError = %q, want %q", got, tt.want)
+// Of every status, a 429 is a limit and says the wait, one from 500 up is the
+// registry failing, and any other is a refusal, whatever the headers say.
+func TestStatusErrorTellsALimitAFailureAndARefusalApart(t *testing.T) {
+	for status := 100; status < 600; status++ {
+		resps, waits := responses(status)
+		for i, resp := range resps {
+			want := fmt.Sprintf("unexpected HTTP %d; retry once, and if it persists the registry is rejecting the request", status)
+			switch {
+			case status == 429:
+				want = "rate limited" + waits[i]
+			case status >= 500:
+				want = fmt.Sprintf("HTTP %d; the registry is failing, retry later", status)
 			}
-		})
+			if got := StatusError(resp, now).Error(); got != want {
+				t.Fatalf("StatusError(%+v) = %q, want %q", resp, got, want)
+			}
+		}
 	}
 }

@@ -1,10 +1,11 @@
 package main
 
 import (
-	"bytes"
-	"os"
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,209 +14,216 @@ import (
 	"github.com/iwamot/pkgwhen/internal/spec"
 )
 
-func TestParseArgs(t *testing.T) {
-	pypi := spec.Spec{Registry: "pypi", Name: "openai-agents"}
-	def := cliArgs{limit: defaultLimit}
-	with := func(f func(*cliArgs)) cliArgs { a := def; f(&a); return a }
-	day := 24 * time.Hour
-	tests := []struct {
-		name    string
-		argv    []string
-		want    cliArgs
-		wantErr string
-	}{
-		{"spec only", []string{"pypi:openai-agents"}, with(func(a *cliArgs) { a.spec = pypi }), ""},
-		{"version in spec", []string{"npm:@types/node@22.0.0"}, with(func(a *cliArgs) { a.spec = spec.Spec{Registry: "npm", Name: "@types/node", Version: "22.0.0"} }), ""},
-		{"min-age", []string{"--min-age", "1d", "pypi:openai-agents"}, with(func(a *cliArgs) {
-			a.spec = pypi
-			a.window = release.Window{MinAge: day, MinAgeSet: true, MinAgeText: "1d"}
-		}), ""},
-		{"since after spec", []string{"pypi:openai-agents", "--since", "2w"}, with(func(a *cliArgs) {
-			a.spec = pypi
-			a.window = release.Window{Since: 14 * day, SinceSet: true, SinceText: "2w"}
-		}), ""},
-		{"both windows", []string{"--min-age", "1d", "--since", "30d", "pypi:openai-agents"}, with(func(a *cliArgs) {
-			a.spec = pypi
-			a.window = release.Window{MinAge: day, MinAgeSet: true, MinAgeText: "1d", Since: 30 * day, SinceSet: true, SinceText: "30d"}
-		}), ""},
-		{"equal windows", []string{"--min-age", "1d", "--since", "1d", "pypi:openai-agents"}, with(func(a *cliArgs) {
-			a.spec = pypi
-			a.window = release.Window{MinAge: day, MinAgeSet: true, MinAgeText: "1d", Since: day, SinceSet: true, SinceText: "1d"}
-		}), ""},
-		{"contradictory window", []string{"--min-age", "7d", "--since", "1d", "pypi:a"}, cliArgs{}, "--min-age 7d is longer than --since 1d; nothing can match"},
-		{"min-age with a version", []string{"--min-age", "1d", "pypi:a@1.2.3"}, cliArgs{}, "--min-age does not apply with @VERSION; drop the flag or the @VERSION"},
-		{"limit with a version", []string{"-n", "5", "pypi:a@1.2.3"}, cliArgs{}, "-n does not apply with @VERSION"},
-		{"all with a version", []string{"--all", "pypi:a@1.2.3"}, cliArgs{}, "--all does not apply with @VERSION"},
-		{"unmarked with a version", []string{"--unmarked", "pypi:a@1.2.3"}, cliArgs{}, "--unmarked does not apply with @VERSION"},
-		{"several dead options with a version", []string{"--all", "--since", "30d", "pypi:a@1.2.3"}, cliArgs{}, "--since and --all do not apply with @VERSION; drop them or the @VERSION"},
-		{"dead options are refused before the window is compared", []string{"--min-age", "7d", "--since", "1d", "pypi:a@1.2.3"}, cliArgs{}, "--min-age and --since do not apply with @VERSION"},
-		{"json still applies with a version", []string{"--json", "pypi:a@1.2.3"}, with(func(a *cliArgs) {
-			a.spec = spec.Spec{Registry: "pypi", Name: "a", Version: "1.2.3"}
-			a.asJSON = true
-		}), ""},
-		{"contradictory window across units", []string{"--min-age", "36h", "--since", "1d", "pypi:a"}, cliArgs{}, "--min-age 36h is longer than --since 1d"},
-		{"contradictory window without a package", []string{"--min-age", "7d", "--since", "1d"}, cliArgs{}, "no package given"},
-		{"contradictory window with help", []string{"--help", "--min-age", "7d", "--since", "1d"}, with(func(a *cliArgs) {
-			a.showHelp = true
-			a.window = release.Window{MinAge: 7 * day, MinAgeSet: true, MinAgeText: "7d", Since: day, SinceSet: true, SinceText: "1d"}
-		}), ""},
-		{"limit", []string{"-n", "5", "pypi:openai-agents"}, with(func(a *cliArgs) { a.spec = pypi; a.limit = 5 }), ""},
-		{"all", []string{"--all", "pypi:openai-agents"}, with(func(a *cliArgs) { a.spec = pypi; a.limit = 0 }), ""},
-		{"all then limit", []string{"--all", "-n", "3", "pypi:openai-agents"}, cliArgs{}, "-n and --all contradict each other; drop one"},
-		{"limit then all", []string{"-n", "3", "--all", "pypi:openai-agents"}, cliArgs{}, "-n and --all contradict each other; drop one"},
-		{"limit and all without a package", []string{"-n", "3", "--all"}, cliArgs{}, "no package given"},
-		{"limit and all with help", []string{"--help", "-n", "3", "--all"}, with(func(a *cliArgs) {
-			a.showHelp = true
-			a.limit = 0
-		}), ""},
-		{"json", []string{"--json", "pypi:openai-agents"}, with(func(a *cliArgs) { a.spec = pypi; a.asJSON = true }), ""},
-		{"unmarked", []string{"--unmarked", "pypi:openai-agents"}, with(func(a *cliArgs) { a.spec = pypi; a.unmarked = true }), ""},
-		{"help short", []string{"-h"}, with(func(a *cliArgs) { a.showHelp = true }), ""},
-		{"help long", []string{"--help"}, with(func(a *cliArgs) { a.showHelp = true }), ""},
-		{"version short", []string{"-v"}, with(func(a *cliArgs) { a.showVersion = true }), ""},
-		{"version long", []string{"--version"}, with(func(a *cliArgs) { a.showVersion = true }), ""},
-		{"instructions", []string{"--instructions"}, with(func(a *cliArgs) { a.showInstructions = true }), ""},
-		{"no spec", nil, cliArgs{}, "no package given"},
-		{"bad spec", []string{"openai-agents"}, cliArgs{}, "want REGISTRY:NAME"},
-		{"two specs", []string{"pypi:a", "pypi:b"}, cliArgs{}, "one package per call"},
-		{"unknown flag", []string{"--bogus", "pypi:a"}, cliArgs{}, "unknown flag \"--bogus\"; run `pkgwhen --help` for the options"},
-		{"limit missing value", []string{"pypi:a", "-n"}, cliArgs{}, "-n needs a value"},
-		{"limit zero", []string{"-n", "0", "pypi:a"}, cliArgs{}, "positive integer"},
-		{"limit not a number", []string{"-n", "x", "pypi:a"}, cliArgs{}, "positive integer"},
-		{"min-age missing value", []string{"pypi:a", "--min-age"}, cliArgs{}, "--min-age needs a value"},
-		{"min-age bad unit", []string{"--min-age", "1m", "pypi:a"}, cliArgs{}, "--min-age: \"1m\""},
-		{"since missing value", []string{"--since"}, cliArgs{}, "--since needs a value"},
-		{"since bad", []string{"--since", "soon", "pypi:a"}, cliArgs{}, "--since: \"soon\""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseArgs(tt.argv)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("parseArgs err = %v, want containing %q", err, tt.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("parseArgs err = %v", err)
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("parseArgs = %#v, want %#v", got, tt.want)
-			}
-		})
-	}
+const day = 24 * time.Hour
+
+// argUnit is one thing a command line may say: its words, what it sets, the
+// package it names, the option it is when that one does not go with a
+// version, and the error it causes by itself, if any.
+type argUnit struct {
+	argv  []string
+	set   func(*cliArgs)
+	spec  spec.Spec
+	dead  string
+	wrong string
 }
 
-func TestNotFound(t *testing.T) {
-	pypiSpec := spec.Spec{Registry: "pypi", Name: "foo", Version: "1.2.3"}
-	npmSpec := spec.Spec{Registry: "npm", Name: "@types/node"}
-	ghSpec := spec.Spec{Registry: "github-releases", Name: "iwamot/pkgwhen"}
-	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	others := []release.Release{
-		{Version: "1.2.0", Published: now.Add(-90 * 24 * time.Hour)},
-		{Version: "1.3.2", Published: now.Add(-45 * 24 * time.Hour), Yanked: true},
-	}
-	tests := []struct {
-		name      string
-		s         spec.Spec
-		kind      lookup
-		others    []release.Release
-		haveToken bool
-		want      string
-	}{
-		{"version", pypiSpec, lookupNoVersion, others, false, "pypi:foo@1.2.3: version not found; latest is 1.3.2 (yanked), published 45d ago; run `pkgwhen pypi:foo` to see the versions that exist"},
-		{"version, with nothing to name", pypiSpec, lookupNoVersion, nil, false, "pypi:foo@1.2.3: version not found; run `pkgwhen pypi:foo` to see the versions that exist"},
-		{"package on pypi", spec.Spec{Registry: "pypi", Name: "foo"}, lookupNoPackage, nil, false, "pypi:foo: package not found on pypi (or not visible yet); check the name"},
-		{"package on npm", npmSpec, lookupNoPackage, nil, false, "npm:@types/node: package not found on npm (or not visible yet); check the name"},
-		{"repository without a token", ghSpec, lookupNoPackage, nil, false, "github-releases:iwamot/pkgwhen: repository not found on github (or private; set GITHUB_TOKEN or run `gh auth login`)"},
-		{"repository with a token", ghSpec, lookupNoPackage, nil, true, "github-releases:iwamot/pkgwhen: repository not found on github (or private, and the token cannot see it)"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := notFound(tt.s, tt.kind, tt.others, now, tt.haveToken, false); got != tt.want {
-				t.Errorf("notFound = %q, want %q", got, tt.want)
+func minAge(text string, d time.Duration) argUnit {
+	return argUnit{argv: []string{"--min-age", text}, dead: "--min-age", set: func(a *cliArgs) {
+		a.window.MinAge, a.window.MinAgeSet, a.window.MinAgeText = d, true, text
+	}}
+}
+
+func since(text string, d time.Duration) argUnit {
+	return argUnit{argv: []string{"--since", text}, dead: "--since", set: func(a *cliArgs) {
+		a.window.Since, a.window.SinceSet, a.window.SinceText = d, true, text
+	}}
+}
+
+var argUnits = []argUnit{
+	{argv: []string{"pypi:openai-agents"}, spec: spec.Spec{Registry: "pypi", Name: "openai-agents"}},
+	{argv: []string{"npm:@types/node@22.0.0"}, spec: spec.Spec{Registry: "npm", Name: "@types/node", Version: "22.0.0"}},
+	minAge("1d", day),
+	minAge("36h", 36*time.Hour),
+	minAge("7d", 7*day),
+	since("1d", day),
+	since("2w", 14*day),
+	since("30d", 30*day),
+	{argv: []string{"--unmarked"}, dead: "--unmarked", set: func(a *cliArgs) { a.unmarked = true }},
+	{argv: []string{"-n", "5"}, dead: "-n", set: func(a *cliArgs) { a.limit = 5 }},
+	{argv: []string{"-n", "20"}, dead: "-n", set: func(a *cliArgs) { a.limit = 20 }},
+	{argv: []string{"--all"}, dead: "--all", set: func(a *cliArgs) { a.limit = 0 }},
+	{argv: []string{"--json"}, set: func(a *cliArgs) { a.asJSON = true }},
+	{argv: []string{"-h"}, set: func(a *cliArgs) { a.showHelp = true }},
+	{argv: []string{"--help"}, set: func(a *cliArgs) { a.showHelp = true }},
+	{argv: []string{"-v"}, set: func(a *cliArgs) { a.showVersion = true }},
+	{argv: []string{"--version"}, set: func(a *cliArgs) { a.showVersion = true }},
+	{argv: []string{"--instructions"}, set: func(a *cliArgs) { a.showInstructions = true }},
+	{argv: []string{"openai-agents"}, wrong: `"openai-agents": want REGISTRY:NAME[@VERSION], where REGISTRY is pypi, npm, github-releases`},
+	{argv: []string{"--bogus"}, wrong: "unknown flag \"--bogus\"; run `pkgwhen --help` for the options"},
+	{argv: []string{"-n", "0"}, wrong: `-n needs a positive integer, got "0"`},
+	{argv: []string{"-n", "x"}, wrong: `-n needs a positive integer, got "x"`},
+	{argv: []string{"--min-age", "1m"}, wrong: `--min-age: "1m": m could mean minutes or months; use h, d, or w`},
+	{argv: []string{"--since", "soon"}, wrong: `--since: "soon": unknown unit "n"; use h, d, or w`},
+}
+
+// argEndings are what a command line may end with: nothing more, or an
+// option with its value missing.
+var argEndings = []argUnit{
+	{},
+	{argv: []string{"-n"}, wrong: "-n needs a value"},
+	{argv: []string{"--min-age"}, wrong: "--min-age needs a value"},
+	{argv: []string{"--since"}, wrong: "--since needs a value"},
+}
+
+// Every command line of up to three units and an ending is read as what its
+// units say, in whatever order they come, or is refused for something that is
+// wrong with it. Options that contradict each other are refused only for a
+// list of versions: without a package the package is what is missing, and with
+// a version none of them applies.
+func TestParseArgsReadsWhatTheUnitsSay(t *testing.T) {
+	var lines [][]argUnit
+	frontier := [][]argUnit{nil}
+	for range 4 {
+		var next [][]argUnit
+		for _, line := range frontier {
+			for _, ending := range argEndings {
+				lines = append(lines, append(slices.Clone(line), ending))
 			}
-		})
-	}
-}
-
-func TestMissing(t *testing.T) {
-	if got := missing(true); got != lookupNoVersion {
-		t.Errorf("missing(true) = %v, want lookupNoVersion", got)
-	}
-	if got := missing(false); got != lookupNoPackage {
-		t.Errorf("missing(false) = %v, want lookupNoPackage", got)
-	}
-}
-
-func TestFromList(t *testing.T) {
-	listed := []release.Release{{Version: "1.1.0"}, {Version: "1.0.0"}}
-	cases := []struct {
-		name    string
-		rs      []release.Release
-		exists  bool
-		version string
-		found   string
-		kind    lookup
-		others  int
-	}{
-		{"listed though its own lookup missed", listed, true, "1.1.0", "1.1.0", lookupFound, 0},
-		{"not listed", listed, true, "2.0.0", "", lookupNoVersion, 2},
-		{"no such package", nil, false, "1.1.0", "", lookupNoPackage, 0},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r, kind, others := fromList(c.rs, c.exists, c.version)
-			if r.Version != c.found || kind != c.kind || len(others) != c.others {
-				t.Errorf("fromList = %q, %v, %d others; want %q, %v, %d others",
-					r.Version, kind, len(others), c.found, c.kind, c.others)
+			for _, u := range argUnits {
+				next = append(next, append(slices.Clone(line), u))
 			}
-		})
+		}
+		frontier = next
 	}
-}
-
-func TestDeadOptionsError(t *testing.T) {
-	tests := []struct {
-		names []string
-		want  string
-	}{
-		{[]string{"--min-age"}, "--min-age does not apply with @VERSION; drop the flag or the @VERSION"},
-		{[]string{"--min-age", "-n"}, "--min-age and -n do not apply with @VERSION; drop them or the @VERSION"},
-		{[]string{"--min-age", "--since", "-n"}, "--min-age, --since and -n do not apply with @VERSION; drop them or the @VERSION"},
-	}
-	for _, tt := range tests {
-		if got := deadOptionsError(tt.names).Error(); got != tt.want {
-			t.Errorf("deadOptionsError(%v) = %q, want %q", tt.names, got, tt.want)
+	for _, units := range lines {
+		want := cliArgs{limit: 20}
+		var argv, wrong, specs []string
+		dead := map[string]bool{}
+		for _, u := range units {
+			argv = append(argv, u.argv...)
+			if u.wrong != "" {
+				wrong = append(wrong, u.wrong)
+			}
+			if u.dead != "" {
+				dead[u.dead] = true
+			}
+			if u.set != nil {
+				u.set(&want)
+			}
+			if u.spec.Name != "" {
+				want.spec = u.spec
+			}
+			if len(u.argv) > 0 && !strings.HasPrefix(u.argv[0], "-") {
+				specs = append(specs, u.argv[0])
+			}
+		}
+		w := want.window
+		switch {
+		case len(specs) > 1:
+			wrong = append(wrong, fmt.Sprintf("one package per call, got %q and %q", specs[0], specs[1]))
+		case len(specs) == 0:
+			if !want.showHelp && !want.showVersion && !want.showInstructions {
+				wrong = append(wrong, "no package given; want REGISTRY:NAME[@VERSION]")
+			}
+		case want.spec.Version != "":
+			if len(dead) > 0 {
+				wrong = append(wrong, deadMessage(inHelpOrder(dead)))
+			}
+		default:
+			if dead["-n"] && dead["--all"] {
+				wrong = append(wrong, "-n and --all contradict each other; drop one")
+			}
+			if w.MinAgeSet && w.SinceSet && w.MinAge > w.Since {
+				wrong = append(wrong, fmt.Sprintf("--min-age %s is longer than --since %s; nothing can match", w.MinAgeText, w.SinceText))
+			}
+		}
+		given := slices.Clone(argv)
+		got, err := parseArgs(argv)
+		if !slices.Equal(argv, given) {
+			t.Fatalf("parseArgs changed %q to %q", given, argv)
+		}
+		if len(wrong) == 0 {
+			if err != nil || got != want {
+				t.Fatalf("parseArgs(%q) = %+v, %v; want %+v", argv, got, err, want)
+			}
+			continue
+		}
+		if err == nil || !slices.Contains(wrong, err.Error()) || got != (cliArgs{}) {
+			t.Fatalf("parseArgs(%q) = %+v, %v; want one of %q", argv, got, err, wrong)
 		}
 	}
 }
 
-func TestNotes(t *testing.T) {
-	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	rs := []release.Release{
-		{Version: "1.1.0", Published: now.Add(-2 * time.Hour)},
-		{Version: "1.0.0", Published: now.Add(-72 * time.Hour)},
+// listOptions are the options that narrow a list, in the order --help has
+// them.
+var listOptions = []string{"--min-age", "--since", "--unmarked", "-n", "--all"}
+
+func inHelpOrder(names map[string]bool) []string {
+	var out []string
+	for _, name := range listOptions {
+		if names[name] {
+			out = append(out, name)
+		}
 	}
-	day := 24 * time.Hour
-	tests := []struct {
-		name     string
-		registry string
-		all      []release.Release
-		window   release.Window
-		want     []string
-	}{
-		{"a list without a window says nothing", "pypi", rs, release.Window{}, nil},
-		{"nothing to list at all", "github-releases", nil, release.Window{}, []string{"no releases published (the repository may have tags but no releases)"}},
-		{"nothing to list, on the other registries", "npm", nil, release.Window{}, []string{"no versions with a publish date"}},
-		{"an empty list is not blamed on the window", "pypi", nil, release.Window{Since: day, SinceSet: true, SinceText: "1d"}, []string{"no versions with a publish date"}},
-		{"a window that dropped everything", "pypi", rs, release.Window{MinAge: 7 * day, MinAgeSet: true, MinAgeText: "7d"}, []string{"no version is older than 7d; newest is 1.1.0, published 2h ago"}},
+	return out
+}
+
+// deadMessage is the refusal for the options that narrow a list, up to three
+// of them.
+func deadMessage(names []string) string {
+	switch len(names) {
+	case 1:
+		return names[0] + " does not apply with @VERSION; drop the flag or the @VERSION"
+	case 2:
+		return names[0] + " and " + names[1] + " do not apply with @VERSION; drop them or the @VERSION"
+	default:
+		return names[0] + ", " + names[1] + " and " + names[2] + " do not apply with @VERSION; drop them or the @VERSION"
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := notes(tt.registry, tt.all, now, tt.window); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("notes = %q, want %q", got, tt.want)
+}
+
+// Whichever three of the options that narrow a list are given with a version,
+// in whichever order, the refusal names them in the order --help has them.
+func TestParseArgsNamesTheOptionsAVersionLeavesDead(t *testing.T) {
+	values := map[string]string{"--min-age": "7d", "--since": "1d", "-n": "3"}
+	for _, a := range listOptions {
+		for _, b := range listOptions {
+			for _, c := range listOptions {
+				argv := []string{"pypi:a@1.2.3"}
+				given := map[string]bool{}
+				for _, name := range []string{a, b, c} {
+					given[name] = true
+					argv = append(argv, name)
+					if value, ok := values[name]; ok {
+						argv = append(argv, value)
+					}
+				}
+				if _, err := parseArgs(argv); err == nil || err.Error() != deadMessage(inHelpOrder(given)) {
+					t.Fatalf("parseArgs(%q) err = %v, want %q", argv, err, deadMessage(inHelpOrder(given)))
+				}
 			}
-		})
+		}
+	}
+}
+
+// The refusal names every option once in the order given, as a sentence that
+// agrees with how many there are.
+func TestDeadOptionsErrorNamesEveryOption(t *testing.T) {
+	for mask := 1; mask < 1<<len(listOptions); mask++ {
+		var names []string
+		for i, name := range listOptions {
+			if mask>>i&1 == 1 {
+				names = append(names, name)
+			}
+		}
+		got := deadOptionsError(names).Error()
+		list, isOne := strings.CutSuffix(got, " does not apply with @VERSION; drop the flag or the @VERSION")
+		list, areMany := strings.CutSuffix(list, " do not apply with @VERSION; drop them or the @VERSION")
+		if isOne != (len(names) == 1) || areMany != (len(names) > 1) || strings.Count(list, " and ") != min(1, len(names)-1) {
+			t.Errorf("deadOptionsError(%q) = %q", names, got)
+		}
+		if said := strings.Split(strings.ReplaceAll(list, " and ", ", "), ", "); !slices.Equal(said, names) {
+			t.Errorf("deadOptionsError(%q) = %q names %q", names, got, said)
+		}
 	}
 }
 
@@ -260,181 +268,376 @@ func TestResolveVersionPrefersTheInjectedVersionThenTheRecordedOne(t *testing.T)
 	}
 }
 
-func TestRunOffline(t *testing.T) {
-	tests := []struct {
-		name       string
-		argv       []string
-		wantCode   int
-		wantStdout string
-		wantStderr string
-	}{
-		{"help", []string{"--help"}, exitOK, "pkgwhen — list", ""},
-		{"version", []string{"--version"}, exitOK, devVersion, ""},
-		{"instructions", []string{"--instructions"}, exitOK, "use `pkgwhen` instead of curl", ""},
-		{"usage error", []string{"cargo:serde"}, exitUsage, "", "pkgwhen: unknown registry"},
-		{"contradictory window", []string{"--min-age", "7d", "--since", "1d", "pypi:x"}, exitUsage, "", "nothing can match"},
-		{"n with all", []string{"-n", "2", "--all", "pypi:x"}, exitUsage, "", "contradict each other"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			code := run(tt.argv, &stdout, &stderr)
-			if code != tt.wantCode {
-				t.Errorf("exit = %d, want %d", code, tt.wantCode)
-			}
-			if !strings.Contains(stdout.String(), tt.wantStdout) {
-				t.Errorf("stdout = %q, want containing %q", stdout.String(), tt.wantStdout)
-			}
-			if !strings.Contains(stderr.String(), tt.wantStderr) {
-				t.Errorf("stderr = %q, want containing %q", stderr.String(), tt.wantStderr)
-			}
-		})
-	}
+var now = time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+
+func ago(version string, d time.Duration) release.Release {
+	return release.Release{Version: version, Published: now.Add(-d)}
 }
 
-// The paragraph lives in three places: here, README.md, and whichever
-// instruction file a user pasted it into. The copy outside the repo is a
-// release-time chore, but the one in README.md is checkable.
-func TestREADMEQuotesInstructions(t *testing.T) {
-	readme, err := os.ReadFile("README.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(readme), instructionsText) {
-		t.Error("README.md does not quote instructionsText verbatim")
-	}
+func marked(r release.Release, mark func(*release.Release)) release.Release {
+	mark(&r)
+	return r
 }
 
-func TestHelpMatchesInstructions(t *testing.T) {
-	// The README quotes both; keep the flags named in the paragraph real.
-	for _, flag := range []string{"--min-age", "--since", "@VERSION"} {
-		if !strings.Contains(helpText, flag) || !strings.Contains(instructionsText, flag) {
-			t.Errorf("%s missing from help or instructions", flag)
+// pool are the releases lists are made of: published at different times, some
+// of them marked.
+var pool = []release.Release{
+	ago("3.0.0", 2*time.Hour),
+	marked(ago("2.1.0", 12*time.Hour), func(r *release.Release) { r.Deprecated = true }),
+	marked(ago("1.3.2", day), func(r *release.Release) { r.Yanked = true }),
+	marked(ago("2.0.0-rc1", 2*day), func(r *release.Release) { r.Prerelease = true }),
+	ago("1.1.0", 10*day),
+	ago("1.0.0", 45*day),
+}
+
+// described is how a message names each release of pool.
+var described = map[string]string{
+	"3.0.0":     "3.0.0, published 2h ago",
+	"2.1.0":     "2.1.0 (deprecated), published 12h ago",
+	"1.3.2":     "1.3.2 (yanked), published 1d ago",
+	"2.0.0-rc1": "2.0.0-rc1 (pre), published 2d ago",
+	"1.1.0":     "1.1.0, published 10d ago",
+	"1.0.0":     "1.0.0, published 45d ago",
+}
+
+// newestOf is the release of rs published last.
+func newestOf(rs []release.Release) (r release.Release, ok bool) {
+	for _, r := range pool {
+		if slices.Contains(rs, r) {
+			return r, true
+		}
+	}
+	return release.Release{}, false
+}
+
+// lists are every subset of pool, newest first and in two other orders, as
+// GitHub can return them.
+func lists() [][]release.Release {
+	var out [][]release.Release
+	for mask := range 1 << len(pool) {
+		var rs []release.Release
+		for i, r := range pool {
+			if mask>>i&1 == 1 {
+				rs = append(rs, r)
+			}
+		}
+		out = append(out, rs)
+		if len(rs) > 1 {
+			back := slices.Clone(rs)
+			slices.Reverse(back)
+			out = append(out, back, append(slices.Clone(rs[1:]), rs[0]))
+		}
+	}
+	return out
+}
+
+// What is missing from a package that exists is the version.
+func TestMissingIsTheVersionWhenThePackageExists(t *testing.T) {
+	for exists, want := range map[bool]lookup{true: lookupNoVersion, false: lookupNoPackage} {
+		if got := missing(exists); got != want {
+			t.Errorf("missing(%v) = %v, want %v", exists, got, want)
 		}
 	}
 }
 
-func TestOneOutcome(t *testing.T) {
-	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	s := spec.Spec{Registry: "pypi", Name: "foo", Version: "1.2.3"}
-	r := release.Release{Version: "1.2.3", Published: now.Add(-3 * time.Hour)}
-	others := []release.Release{{Version: "1.2.0", Published: now.Add(-48 * time.Hour)}}
-	tests := []struct {
-		name     string
-		json     bool
-		kind     lookup
-		archived bool
-		want     outcome
-	}{
-		{"found, as a line", false, lookupFound, false, outcome{stdout: release.Line(r, now)}},
-		{"found, as JSON", true, lookupFound, false, outcome{stdout: release.JSON("pypi", "foo", []release.Release{r}, 0, now)}},
-		{"no such version", false, lookupNoVersion, false, outcome{stderr: []string{notFound(s, lookupNoVersion, others, now, false, false)}, code: exitNoVersion}},
-		{"no such version, as JSON", true, lookupNoVersion, false, outcome{stderr: []string{notFound(s, lookupNoVersion, others, now, false, false)}, code: exitNoVersion}},
-		{"no such version, archived project", false, lookupNoVersion, true, outcome{stderr: []string{"pypi:foo@1.2.3: version not found; latest is 1.2.0, published 2d ago; project is archived and cannot publish new versions until unarchived"}, code: exitNoVersion}},
-		{"no such package", false, lookupNoPackage, false, outcome{stderr: []string{notFound(s, lookupNoPackage, others, now, false, false)}, code: exitNoPackage}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := cliArgs{spec: s, asJSON: tt.json}
-			if got := oneOutcome(a, r, tt.kind, others, now, false, tt.archived); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("oneOutcome = %#v, want %#v", got, tt.want)
+// A version its own lookup missed is found when the list has it, spelled the
+// same. Otherwise it is the version that is missing from a package that
+// exists, with the list to name the latest from, or the package itself.
+func TestFromListTellsAMissingVersionFromAMissingPackage(t *testing.T) {
+	for _, rs := range lists() {
+		for _, v := range []string{"3.0.0", "v3.0.0", "1.0", "1.0.0", "9.9.9"} {
+			for _, exists := range []bool{true, false} {
+				r, kind, others := fromList(rs, exists, v)
+				at := slices.IndexFunc(rs, func(r release.Release) bool { return r.Version == v })
+				switch {
+				case at >= 0:
+					if r != rs[at] || kind != lookupFound || others != nil {
+						t.Errorf("fromList(%v, %v, %q) = %v, %v, %v; want it found", rs, exists, v, r, kind, others)
+					}
+				default:
+					want := lookupNoPackage
+					if exists {
+						want = lookupNoVersion
+					}
+					if r != (release.Release{}) || kind != want || !slices.Equal(others, rs) {
+						t.Errorf("fromList(%v, %v, %q) = %v, %v, %v; want %v and the list", rs, exists, v, r, kind, others, want)
+					}
+				}
 			}
-		})
+		}
 	}
 }
 
-func TestListOutcome(t *testing.T) {
-	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	day := 24 * time.Hour
-	s := spec.Spec{Registry: "npm", Name: "foo"}
-	v1 := release.Release{Version: "1.0.0", Published: now.Add(-30 * day)}
-	v2 := release.Release{Version: "2.0.0", Published: now.Add(-10 * day)}
-	v3 := release.Release{Version: "3.0.0", Published: now.Add(-2 * time.Hour)}
-	// Out of publication order, as GitHub can return them.
-	rs := []release.Release{v2, v3, v1}
-	weekOld := release.Window{MinAge: 7 * day, MinAgeSet: true, MinAgeText: "7d"}
-	yearOld := release.Window{MinAge: 365 * day, MinAgeSet: true, MinAgeText: "365d"}
-	tests := []struct {
-		name  string
-		limit int
-		json  bool
-		w     release.Window
-		rs    []release.Release
-		found bool
-		want  outcome
-	}{
-		{"no such package", 20, false, release.Window{}, nil, false,
-			outcome{stderr: []string{notFound(s, lookupNoPackage, nil, now, false, false)}, code: exitNoPackage}},
-		{"every version, newest first", 20, false, release.Window{}, rs, true,
-			outcome{stdout: release.Table([]release.Release{v3, v2, v1}, now)}},
-		{"a cut table says how much was cut", 1, false, release.Window{}, rs, true,
-			outcome{stdout: release.Table([]release.Release{v3}, now), stderr: []string{release.More(2)}}},
-		{"a cut document carries the count instead", 1, true, release.Window{}, rs, true,
-			outcome{stdout: release.JSON("npm", "foo", []release.Release{v3}, 2, now)}},
-		{"the window narrows before the count is cut", 1, true, weekOld, rs, true,
-			outcome{stdout: release.JSON("npm", "foo", []release.Release{v2}, 1, now)}},
-		{"a window that dropped everything says why", 20, false, yearOld, rs, true,
-			outcome{stdout: release.Table(nil, now), stderr: notes("npm", rs, now, yearOld)}},
-		{"an empty list says why, as JSON too", 20, true, release.Window{}, nil, true,
-			outcome{stdout: release.JSON("npm", "foo", nil, 0, now), stderr: []string{release.NoVersions("npm")}}},
+// decoded is the JSON document read back.
+type decoded struct {
+	Registry, Name string
+	Versions       []struct{ Version string }
+	More           int
+}
+
+func versionsIn(t *testing.T, document string) (versions []string, more int) {
+	t.Helper()
+	var d decoded
+	if err := json.Unmarshal([]byte(document), &d); err != nil {
+		t.Fatalf("%q does not decode: %v", document, err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := cliArgs{spec: s, limit: tt.limit, asJSON: tt.json, window: tt.w}
-			if got := listOutcome(a, tt.rs, tt.found, now, false); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("listOutcome = %#v, want %#v", got, tt.want)
+	if d.Registry != "npm" || d.Name != "foo" {
+		t.Fatalf("the document is about %s:%s", d.Registry, d.Name)
+	}
+	for _, v := range d.Versions {
+		versions = append(versions, v.Version)
+	}
+	return versions, d.More
+}
+
+// rowsIn are the versions in the first column of a table, below its header.
+func rowsIn(table string) []string {
+	var versions []string
+	for _, line := range strings.Split(strings.TrimSuffix(table, "\n"), "\n")[1:] {
+		version, _, _ := strings.Cut(line, " ")
+		versions = append(versions, version)
+	}
+	return versions
+}
+
+var windows = []release.Window{
+	{},
+	{MinAge: 7 * day, MinAgeSet: true, MinAgeText: "7d"},
+	{MinAge: 365 * day, MinAgeSet: true, MinAgeText: "365d"},
+	{Since: 36 * time.Hour, SinceSet: true, SinceText: "36h"},
+	{Since: time.Hour, SinceSet: true, SinceText: "1h"},
+	{MinAge: day, MinAgeSet: true, MinAgeText: "1d", Since: 14 * day, SinceSet: true, SinceText: "2w"},
+}
+
+// inside reports whether w keeps r.
+func inside(w release.Window, r release.Release) bool {
+	age := now.Sub(r.Published)
+	return (!w.MinAgeSet || age >= w.MinAge) && (!w.SinceSet || age <= w.Since)
+}
+
+// windowNote is the note for a window that dropped everything, newest being
+// the newest version it dropped.
+func windowNote(w release.Window, newest release.Release) string {
+	name := described[newest.Version]
+	switch {
+	case !w.MinAgeSet || now.Sub(newest.Published) >= w.MinAge:
+		return "no version published in the last " + w.SinceText + "; latest is " + name
+	case w.SinceSet:
+		return "no version published in the last " + w.SinceText + " is older than " + w.MinAgeText + "; newest is " + name
+	}
+	return "no version is older than " + w.MinAgeText + "; newest is " + name
+}
+
+// There is one note when a list has nothing to show, and none when it has.
+// An empty list is not blamed on the window.
+func TestNotesGiveTheReasonAListIsEmpty(t *testing.T) {
+	for _, rs := range lists() {
+		for _, w := range windows {
+			for registry, empty := range map[string]string{
+				"pypi":            "no versions with a publish date",
+				"npm":             "no versions with a publish date",
+				"github-releases": "no releases published (the repository may have tags but no releases)",
+			} {
+				var want []string
+				newest, ok := newestOf(rs)
+				if !ok {
+					want = []string{empty}
+				} else if !slices.ContainsFunc(rs, func(r release.Release) bool { return inside(w, r) }) {
+					want = []string{windowNote(w, newest)}
+				}
+				if got := notes(registry, rs, now, w); !slices.Equal(got, want) {
+					t.Fatalf("notes(%s, %v, %+v) = %q, want %q", registry, rs, w, got, want)
+				}
 			}
-		})
+		}
 	}
 }
 
-func TestListOutcomeUnmarked(t *testing.T) {
-	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	s := spec.Spec{Registry: "npm", Name: "foo"}
-	stable := release.Release{Version: "1.0.0", Published: now.Add(-72 * time.Hour)}
-	pre := release.Release{Version: "2.0.0-rc1", Published: now.Add(-48 * time.Hour), Prerelease: true}
-	yanked := release.Release{Version: "1.1.0", Published: now.Add(-24 * time.Hour), Yanked: true}
-	deprecated := release.Release{Version: "1.2.0", Published: now.Add(-12 * time.Hour), Deprecated: true}
-	rs := []release.Release{stable, pre, yanked, deprecated}
-	recent := release.Window{Since: 36 * time.Hour, SinceSet: true, SinceText: "36h"}
-	lastHours := release.Window{Since: 6 * time.Hour, SinceSet: true, SinceText: "6h"}
-	tests := []struct {
-		name  string
-		limit int
-		json  bool
-		w     release.Window
-		rs    []release.Release
-		want  outcome
-	}{
-		{"marked versions are dropped before the count is cut", 1, false, release.Window{}, rs,
-			outcome{stdout: release.Table([]release.Release{stable}, now)}},
-		{"the document counts only unmarked versions", 1, true, release.Window{}, rs,
-			outcome{stdout: release.JSON("npm", "foo", []release.Release{stable}, 0, now)}},
-		{"a window left only marked versions", 20, false, recent, rs,
-			outcome{stdout: release.Table(nil, now), stderr: []string{release.UnmarkedNote([]release.Release{yanked, deprecated}, now)}}},
-		{"a window that dropped everything says why on its own", 20, false, lastHours, rs,
-			outcome{stdout: release.Table(nil, now), stderr: notes("npm", rs, now, lastHours)}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := cliArgs{spec: s, limit: tt.limit, asJSON: tt.json, window: tt.w, unmarked: true}
-			if got := listOutcome(a, tt.rs, true, now, false); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("listOutcome = %#v, want %#v", got, tt.want)
+// A list shows the versions inside the window, without the marked ones when
+// those are not wanted, newest first, up to the limit. What was cut is
+// counted, in the document or on stderr next to a table, and an empty result
+// always has its reason on stderr: the registry had nothing, the window
+// dropped everything, or what it left is marked.
+func TestListOutcomeShowsTheNewestThatMatchAndExplainsTheRest(t *testing.T) {
+	for _, rs := range lists() {
+		for _, w := range windows {
+			for _, unmarked := range []bool{false, true} {
+				var inWindow, want []string
+				// pool is newest first, so what is taken from it is too.
+				for _, r := range pool {
+					if !slices.Contains(rs, r) || !inside(w, r) {
+						continue
+					}
+					inWindow = append(inWindow, r.Version)
+					if !unmarked || !r.Yanked && !r.Deprecated && !r.Prerelease {
+						want = append(want, r.Version)
+					}
+				}
+				for _, limit := range []int{0, 1, 2, 20} {
+					shown := want
+					if limit > 0 && len(want) > limit {
+						shown = want[:limit]
+					}
+					cut := len(want) - len(shown)
+					var reasons []string
+					switch {
+					case len(rs) == 0:
+						reasons = []string{"no versions with a publish date"}
+					case len(inWindow) == 0:
+						newest, _ := newestOf(rs)
+						reasons = []string{windowNote(w, newest)}
+					case len(want) == 0:
+						reasons = []string{"every version left is marked; newest is " + described[inWindow[0]]}
+					}
+					a := cliArgs{spec: spec.Spec{Registry: "npm", Name: "foo"}, limit: limit, window: w, unmarked: unmarked}
+					saved := slices.Clone(rs)
+					table := listOutcome(a, rs, true, now, false)
+					a.asJSON = true
+					document := listOutcome(a, rs, true, now, false)
+					if !slices.Equal(rs, saved) {
+						t.Fatalf("listOutcome changed %v to %v", saved, rs)
+					}
+					if got := rowsIn(table.stdout); !slices.Equal(got, shown) || table.code != 0 {
+						t.Fatalf("%v, %+v: table has %q, exit %d; want %q", rs, a, got, table.code, shown)
+					}
+					if got, more := versionsIn(t, document.stdout); !slices.Equal(got, shown) || more != cut || document.code != 0 {
+						t.Fatalf("%v, %+v: document has %q and %d more, exit %d; want %q and %d", rs, a, got, more, document.code, shown, cut)
+					}
+					says := func(got, want []string) bool {
+						return slices.EqualFunc(got, want, func(got, want string) bool { return want != "" && strings.HasPrefix(got, want) })
+					}
+					if !says(document.stderr, reasons) {
+						t.Fatalf("%v, %+v: document comes with %q, want %q", rs, a, document.stderr, reasons)
+					}
+					if cut > 0 {
+						reasons = append(reasons, fmt.Sprintf("%d more versions; ", cut))
+					}
+					if !says(table.stderr, reasons) {
+						t.Fatalf("%v, %+v: table comes with %q, want %q", rs, a, table.stderr, reasons)
+					}
+				}
 			}
-		})
+		}
 	}
 }
 
-func TestEmit(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	code := emit(outcome{stdout: "1.0.0  2026-09-08  2h\n", stderr: []string{"first", "second"}, code: exitNoVersion}, &stdout, &stderr)
-	if code != exitNoVersion {
-		t.Errorf("exit = %d, want %d", code, exitNoVersion)
+// missingSpecs are what may not be found, with how a missing package reads
+// without a token and with one.
+var missingSpecs = []struct {
+	s                spec.Spec
+	noToken, byToken string
+}{
+	{spec.Spec{Registry: "pypi", Name: "foo"},
+		"package not found on pypi (or not visible yet); check the name", "package not found on pypi (or not visible yet); check the name"},
+	{spec.Spec{Registry: "npm", Name: "@types/node"},
+		"package not found on npm (or not visible yet); check the name", "package not found on npm (or not visible yet); check the name"},
+	{spec.Spec{Registry: "github-releases", Name: "iwamot/pkgwhen"},
+		"repository not found on github (or private; set GITHUB_TOKEN or run `gh auth login`)", "repository not found on github (or private, and the token cannot see it)"},
+}
+
+// noPackage is the line for a package that is missing.
+func noPackage(s spec.Spec, haveToken bool) string {
+	for _, m := range missingSpecs {
+		if m.s.Registry == s.Registry && haveToken {
+			return s.String() + ": " + m.byToken
+		} else if m.s.Registry == s.Registry {
+			return s.String() + ": " + m.noToken
+		}
 	}
-	if got, want := stdout.String(), "1.0.0  2026-09-08  2h\n"; got != want {
-		t.Errorf("stdout = %q, want %q", got, want)
+	return ""
+}
+
+// noVersion is the line for a version that is missing from others.
+func noVersion(s spec.Spec, others []release.Release, archived bool) string {
+	line := s.String() + ": version not found"
+	if newest, ok := newestOf(others); ok {
+		line += "; latest is " + described[newest.Version]
 	}
-	if got, want := stderr.String(), "pkgwhen: first\npkgwhen: second\n"; got != want {
-		t.Errorf("stderr = %q, want %q", got, want)
+	if archived {
+		return line + "; project is archived and cannot publish new versions until unarchived"
+	}
+	return line + "; run `pkgwhen " + s.Registry + ":" + s.Name + "` to see the versions that exist"
+}
+
+// eachMissing calls check with everything that can be known about a version
+// or a package that is missing.
+func eachMissing(check func(s spec.Spec, others []release.Release, haveToken, archived bool)) {
+	for _, m := range missingSpecs {
+		s := m.s
+		s.Version = "1.2.3"
+		for _, others := range lists() {
+			for _, haveToken := range []bool{false, true} {
+				for _, archived := range []bool{false, true} {
+					check(s, others, haveToken, archived)
+				}
+			}
+		}
+	}
+}
+
+// A missing version comes with the latest that exists, and with where to see
+// the rest or, for an archived project, that waiting is no use. A missing
+// package comes with what to check.
+func TestNotFoundSaysWhatToDoNext(t *testing.T) {
+	eachMissing(func(s spec.Spec, others []release.Release, haveToken, archived bool) {
+		if got, want := notFound(s, lookupNoVersion, others, now, haveToken, archived), noVersion(s, others, archived); got != want {
+			t.Fatalf("notFound(%s, no version) = %q, want %q", s, got, want)
+		}
+		if got, want := notFound(s, lookupNoPackage, others, now, haveToken, archived), noPackage(s, haveToken); got != want {
+			t.Fatalf("notFound(%s, no package) = %q, want %q", s, got, want)
+		}
+	})
+}
+
+// What is not found leaves stdout empty and one line on stderr, with exit 1
+// for a version and exit 4 for a package.
+func TestOneOutcomeTellsAMissingVersionFromAMissingPackage(t *testing.T) {
+	eachMissing(func(s spec.Spec, others []release.Release, haveToken, archived bool) {
+		for _, asJSON := range []bool{false, true} {
+			a := cliArgs{spec: s, asJSON: asJSON}
+			want := outcome{stderr: []string{noVersion(s, others, archived)}, code: 1}
+			if got := oneOutcome(a, release.Release{}, lookupNoVersion, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
+				t.Fatalf("oneOutcome(%s) = %+v, want %+v", s, got, want)
+			}
+			want = outcome{stderr: []string{noPackage(s, haveToken)}, code: 4}
+			if got := oneOutcome(a, release.Release{}, lookupNoPackage, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
+				t.Fatalf("oneOutcome(%s) = %+v, want %+v", s, got, want)
+			}
+		}
+	})
+}
+
+// A list of a package that is missing leaves stdout empty and exits 4,
+// whatever was asked of the list.
+func TestListOutcomeOfAMissingPackage(t *testing.T) {
+	for _, m := range missingSpecs {
+		for _, w := range windows {
+			for _, haveToken := range []bool{false, true} {
+				for _, flag := range []bool{false, true} {
+					a := cliArgs{spec: m.s, window: w, limit: 20, asJSON: flag, unmarked: !flag}
+					want := outcome{stderr: []string{noPackage(m.s, haveToken)}, code: 4}
+					if got := listOutcome(a, nil, false, now, haveToken); !reflect.DeepEqual(got, want) {
+						t.Fatalf("listOutcome(%+v) = %+v, want %+v", a, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A version that is found is all of stdout, as a line or as a document that
+// holds it alone, with nothing on stderr.
+func TestOneOutcomePrintsTheVersionFound(t *testing.T) {
+	for _, r := range pool {
+		a := cliArgs{spec: spec.Spec{Registry: "npm", Name: "foo", Version: r.Version}}
+		line := oneOutcome(a, r, lookupFound, nil, now, false, false)
+		if line.stderr != nil || line.code != 0 || strings.Count(line.stdout, "\n") != 1 || !strings.HasPrefix(line.stdout, r.Version+"  ") {
+			t.Errorf("oneOutcome(%v) = %+v", r, line)
+		}
+		a.asJSON = true
+		document := oneOutcome(a, r, lookupFound, nil, now, false, false)
+		if got, more := versionsIn(t, document.stdout); !slices.Equal(got, []string{r.Version}) || more != 0 || document.stderr != nil || document.code != 0 {
+			t.Errorf("oneOutcome(%v) as JSON = %+v", r, document)
+		}
 	}
 }

@@ -1,118 +1,246 @@
 package github
 
 import (
+	"maps"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/iwamot/pkgwhen/internal/fetch"
+	"github.com/iwamot/pkgwhen/internal/release"
 )
 
-func TestURLs(t *testing.T) {
-	if got := ListURL("aubepkg/aube"); got != "https://api.github.com/repos/aubepkg/aube/releases?per_page=100" {
-		t.Errorf("ListURL = %q", got)
-	}
-	tags := []struct{ tag, want string }{
-		{"v2.2.12", "https://api.github.com/repos/aubepkg/aube/releases/tags/v2.2.12"},
-		{"v2.2.12#x", "https://api.github.com/repos/aubepkg/aube/releases/tags/v2.2.12%23x"},
-		{"v2.2.12%20", "https://api.github.com/repos/aubepkg/aube/releases/tags/v2.2.12%2520"},
-		{"release/1.0", "https://api.github.com/repos/aubepkg/aube/releases/tags/release%2F1.0"},
-	}
-	for _, tt := range tags {
-		if got := TagURL("aubepkg/aube", tt.tag); got != tt.want {
-			t.Errorf("TagURL(%q) = %q, want %q", tt.tag, got, tt.want)
+var tags = []string{
+	"v2.2.12", "2.2.12", "v2.2.12#x", "v2.2.12%20", "release/1.0", "v1?per_page=1", "a b", "v", "vv1", "日本語", "@scope/pkg@1.0.0", "..",
+}
+
+var repos = []string{"aubepkg/aube", "a/b.c-d_e"}
+
+// The list is under the repository and asks for the largest page.
+func TestListURLAsksForTheLargestPage(t *testing.T) {
+	for _, repo := range repos {
+		got, err := url.Parse(ListURL(repo))
+		if err != nil || got.Scheme != "https" || got.Host != "api.github.com" || got.Path != "/repos/"+repo+"/releases" || got.RawQuery != "per_page=100" {
+			t.Errorf("ListURL(%q) = %q", repo, got)
 		}
 	}
 }
 
-func TestAlternateTag(t *testing.T) {
-	if got := AlternateTag("2.2.12"); got != "v2.2.12" {
-		t.Errorf("AlternateTag = %q", got)
-	}
-	if got := AlternateTag("v2.2.12"); got != "2.2.12" {
-		t.Errorf("AlternateTag = %q", got)
-	}
-}
-
-func TestDecodeList(t *testing.T) {
-	data := []byte(`[
-		{"tag_name": "v2.2.13", "draft": true, "prerelease": false, "published_at": null},
-		{"tag_name": "v2.2.12", "draft": false, "prerelease": false, "published_at": "2026-09-06T00:44:39Z"},
-		{"tag_name": "v2.3.0-rc.1", "draft": false, "prerelease": true, "published_at": "2026-09-05T21:42:28Z"}
-	]`)
-	got, err := DecodeList(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("DecodeList = %+v", got)
-	}
-	if got[0].Version != "v2.2.12" || got[0].Prerelease || !got[0].Published.Equal(time.Date(2026, 9, 6, 0, 44, 39, 0, time.UTC)) {
-		t.Errorf("release 0 = %+v", got[0])
-	}
-	if got[1].Version != "v2.3.0-rc.1" || !got[1].Prerelease {
-		t.Errorf("release 1 = %+v", got[1])
-	}
-	if _, err := DecodeList([]byte(`{}`)); err == nil {
-		t.Errorf("bad json err = %v", err)
-	}
-	if _, err := DecodeList([]byte(`[{"tag_name": "v1", "published_at": "soon"}]`)); err == nil || !strings.Contains(err.Error(), "release v1") {
-		t.Errorf("bad time err = %v", err)
+// A tag is one path segment under the repository that reads back as the tag,
+// with nothing of it taken for a query or a fragment.
+func TestTagURLHoldsTheTagAsOneSegment(t *testing.T) {
+	for _, repo := range repos {
+		for _, tag := range tags {
+			got, err := url.Parse(TagURL(repo, tag))
+			if err != nil {
+				t.Fatalf("TagURL(%q, %q): %v", repo, tag, err)
+			}
+			segment, ok := strings.CutPrefix(got.EscapedPath(), "/repos/"+repo+"/releases/tags/")
+			back, err := url.PathUnescape(segment)
+			if got.Scheme != "https" || got.Host != "api.github.com" || !ok || err != nil || back != tag || strings.Contains(segment, "/") || got.RawQuery != "" || got.Fragment != "" {
+				t.Errorf("TagURL(%q, %q) = %q", repo, tag, got)
+			}
+		}
 	}
 }
 
-func TestDecodeOne(t *testing.T) {
-	got, err := DecodeOne([]byte(`{"tag_name": "v2.2.12", "prerelease": false, "published_at": "2026-09-06T00:44:39Z"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Version != "v2.2.12" || !got.Published.Equal(time.Date(2026, 9, 6, 0, 44, 39, 0, time.UTC)) {
-		t.Errorf("DecodeOne = %+v", got)
-	}
-	if _, err := DecodeOne([]byte(`[]`)); err == nil {
-		t.Error("bad json: no error")
-	}
-	if _, err := DecodeOne([]byte(`{"tag_name": "v1", "published_at": ""}`)); err == nil {
-		t.Error("bad time: no error")
+// The other spelling differs by one leading "v", and its other spelling is
+// the tag again.
+func TestAlternateTagAddsOrDropsOneV(t *testing.T) {
+	for _, tag := range tags {
+		other := AlternateTag(tag)
+		if other != "v"+tag && tag != "v"+other {
+			t.Errorf("AlternateTag(%q) = %q", tag, other)
+		}
+		if strings.HasPrefix(tag, "v") == (other == "v"+tag) {
+			t.Errorf("AlternateTag(%q) = %q does not switch the v", tag, other)
+		}
+		if !strings.HasPrefix(tag, "vv") && AlternateTag(other) != tag {
+			t.Errorf("AlternateTag(AlternateTag(%q)) = %q", tag, AlternateTag(other))
+		}
 	}
 }
 
-func TestStatusError(t *testing.T) {
+// releaseDocs are single releases as GitHub sends them, with what each is
+// read as. A draft is not a release yet, and a release whose time does not
+// parse is an error that names it.
+var releaseDocs = []struct {
+	data  string
+	want  release.Release
+	draft bool
+	bad   bool
+}{
+	{data: `{"tag_name": "v2.2.12", "draft": false, "prerelease": false, "published_at": "2026-09-06T00:44:39Z", "created_at": "2020-01-01T00:00:00Z"}`,
+		want: release.Release{Version: "v2.2.12", Published: time.Date(2026, 9, 6, 0, 44, 39, 0, time.UTC)}},
+	{data: `{"tag_name": "v2.3.0-rc.1", "draft": false, "prerelease": true, "published_at": "2026-09-05T21:42:28Z"}`,
+		want: release.Release{Version: "v2.3.0-rc.1", Published: time.Date(2026, 9, 5, 21, 42, 28, 0, time.UTC), Prerelease: true}},
+	// The mark is the field, not the look of the tag.
+	{data: `{"tag_name": "1.0-rc", "published_at": "2026-09-05T21:42:28Z"}`,
+		want: release.Release{Version: "1.0-rc", Published: time.Date(2026, 9, 5, 21, 42, 28, 0, time.UTC)}},
+	{data: `{"tag_name": "v2.2.13", "draft": true, "prerelease": false, "published_at": null}`, draft: true},
+	{data: `{"tag_name": "v1", "published_at": "soon"}`, want: release.Release{Version: "v1"}, bad: true},
+	{data: `{"tag_name": "v0", "published_at": ""}`, want: release.Release{Version: "v0"}, bad: true},
+}
+
+// Every page of up to three releases gives them in order without the drafts,
+// or an error that names the first one that cannot be read.
+func TestDecodeListGivesTheReleasesOfAPageInOrder(t *testing.T) {
+	pages := [][]int{nil}
+	frontier := pages
+	for range 3 {
+		var next [][]int
+		for _, page := range frontier {
+			for i := range releaseDocs {
+				next = append(next, append(slices.Clone(page), i))
+			}
+		}
+		pages = append(pages, next...)
+		frontier = next
+	}
+	for _, page := range pages {
+		var parts []string
+		var want []release.Release
+		bad := ""
+		for _, i := range page {
+			d := releaseDocs[i]
+			parts = append(parts, d.data)
+			switch {
+			case d.bad && bad == "":
+				bad = d.want.Version
+			case !d.draft && !d.bad:
+				want = append(want, d.want)
+			}
+		}
+		data := "[" + strings.Join(parts, ",") + "]"
+		got, err := DecodeList([]byte(data))
+		if bad != "" {
+			if err == nil || !strings.HasPrefix(err.Error(), "release "+bad+": ") || got != nil {
+				t.Fatalf("DecodeList(%s) = %v, %v; want an error that names %s", data, got, err, bad)
+			}
+			continue
+		}
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("DecodeList(%s) = %v, %v; want %v", data, got, err, want)
+		}
+	}
+}
+
+// A release on its own is read as it is in a list.
+func TestDecodeOneReadsAReleaseAsAListDoes(t *testing.T) {
+	for _, d := range releaseDocs {
+		if d.draft {
+			continue
+		}
+		got, err := DecodeOne([]byte(d.data))
+		if d.bad {
+			if err == nil || !strings.HasPrefix(err.Error(), "release "+d.want.Version+": ") {
+				t.Errorf("DecodeOne(%s) = %v, %v; want an error that names it", d.data, got, err)
+			}
+		} else if err != nil || got != d.want {
+			t.Errorf("DecodeOne(%s) = %v, %v; want %v", d.data, got, err, d.want)
+		}
+	}
+}
+
+// anotherShape are documents that are neither a release nor a page of them.
+var anotherShape = []string{"", "not json", `"x"`, "1", `[1]`, `{"tag_name": 1}`}
+
+func TestDecodeListRefusesAnotherDocument(t *testing.T) {
+	for _, data := range append(slices.Clone(anotherShape), "{}", releaseDocs[0].data) {
+		if got, err := DecodeList([]byte(data)); err == nil {
+			t.Errorf("DecodeList(%s) = %v, want an error", data, got)
+		}
+	}
+}
+
+func TestDecodeOneRefusesAnotherDocument(t *testing.T) {
+	for _, data := range append(slices.Clone(anotherShape), "[]", "["+releaseDocs[0].data+"]") {
+		if got, err := DecodeOne([]byte(data)); err == nil {
+			t.Errorf("DecodeOne(%s) = %v, want an error", data, got)
+		}
+	}
+}
+
+// A document with a time gives a release of its tag and its mark at that
+// time, and one without is an error that names the tag.
+func TestFromDocNeedsATime(t *testing.T) {
+	want := time.Date(2026, 9, 6, 0, 44, 39, 0, time.UTC)
+	for _, tag := range tags {
+		for _, pre := range []bool{false, true} {
+			for _, stamp := range []string{"2026-09-06T00:44:39Z", "2026-09-06T09:44:39+09:00"} {
+				got, err := fromDoc(doc{TagName: tag, Prerelease: pre, PublishedAt: stamp})
+				if err != nil || got.Version != tag || got.Prerelease != pre || !got.Published.Equal(want) || got.Yanked || got.Deprecated {
+					t.Errorf("fromDoc(%q, %q) = %+v, %v", tag, stamp, got, err)
+				}
+			}
+			for _, stamp := range []string{"", "soon", "2026-09-06"} {
+				if got, err := fromDoc(doc{TagName: tag, Prerelease: pre, PublishedAt: stamp}); err == nil || !strings.HasPrefix(err.Error(), "release "+tag+": ") {
+					t.Errorf("fromDoc(%q, %q) = %+v, %v; want an error", tag, stamp, got, err)
+				}
+			}
+		}
+	}
+}
+
+// A limit is a 429, or a 403 whose headers say so. It says the wait, and that
+// a token raises the limit when there is none. A 403 that is not a limit
+// points at the token, and every other status reads as it does for any
+// registry.
+func TestStatusErrorTellsALimitFromATokenWithoutAccess(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	epoch := func(d time.Duration) string { return strconv.FormatInt(now.Add(d).Unix(), 10) }
-	tests := []struct {
-		name      string
-		resp      fetch.Response
-		haveToken bool
-		want      string
-	}{
-		{"hourly limit without a token", fetch.Response{Status: 403, RateLimitRemaining: "0", RateLimitReset: epoch(12 * time.Minute)}, false, "rate limited for 12m; set GITHUB_TOKEN or run `gh auth login`"},
-		{"hourly limit with a token", fetch.Response{Status: 403, RateLimitRemaining: "0", RateLimitReset: epoch(12 * time.Minute)}, true, "rate limited for 12m"},
-		{"retry-after wins over the reset", fetch.Response{Status: 429, RetryAfter: "30", RateLimitRemaining: "0", RateLimitReset: epoch(12 * time.Minute)}, true, "rate limited; retry after 30s"},
-		{"429 with no headers", fetch.Response{Status: 429}, true, "rate limited; wait at least a minute"},
-		{"a reset that has passed", fetch.Response{Status: 403, RateLimitRemaining: "0", RateLimitReset: epoch(-time.Minute)}, true, "rate limited; wait at least a minute"},
-		{"a reset that does not parse", fetch.Response{Status: 403, RateLimitRemaining: "0", RateLimitReset: "soon"}, true, "rate limited; wait at least a minute"},
-		{"a retry-after that does not parse", fetch.Response{Status: 403, RetryAfter: "Wed, 21 Oct 2026 07:28:00 GMT"}, true, "rate limited; wait at least a minute"},
-		{"403 that is not a limit", fetch.Response{Status: 403, RateLimitRemaining: "12"}, true, "HTTP 403; the token may lack access to this repository"},
-		{"a server error is delegated", fetch.Response{Status: 500, RateLimitRemaining: "0"}, true, "HTTP 500; the registry is failing, retry later"},
-		{"another status is delegated", fetch.Response{Status: 451, RateLimitRemaining: "0"}, true, "unexpected HTTP 451; retry once, and if it persists the registry is rejecting the request"},
+	others := map[int]string{
+		400: "unexpected HTTP 400; retry once, and if it persists the registry is rejecting the request",
+		401: "unexpected HTTP 401; retry once, and if it persists the registry is rejecting the request",
+		451: "unexpected HTTP 451; retry once, and if it persists the registry is rejecting the request",
+		500: "HTTP 500; the registry is failing, retry later",
+		503: "HTTP 503; the registry is failing, retry later",
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := StatusError(tt.resp, tt.haveToken, now).Error(); got != tt.want {
-				t.Errorf("StatusError = %q, want %q", got, tt.want)
+	for _, status := range []int{400, 401, 403, 429, 451, 500, 503} {
+		for _, after := range []string{"", "30", "Wed, 21 Oct 2026 07:28:00 GMT"} {
+			for _, remaining := range []string{"", "0", "12"} {
+				for _, reset := range []string{"", "soon", epoch(12 * time.Minute), epoch(-time.Minute)} {
+					for _, haveToken := range []bool{false, true} {
+						want := "rate limited; wait at least a minute"
+						switch {
+						case after == "30":
+							want = "rate limited; retry after 30s"
+						case remaining == "0" && reset == epoch(12*time.Minute):
+							want = "rate limited for 12m"
+						}
+						if !haveToken {
+							want += "; set GITHUB_TOKEN or run `gh auth login`"
+						}
+						switch {
+						case status == 403 && after == "" && remaining != "0":
+							want = "HTTP 403; the token may lack access to this repository"
+						case others[status] != "":
+							want = others[status]
+						}
+						resp := fetch.Response{Status: status, RetryAfter: after, RateLimitRemaining: remaining, RateLimitReset: reset}
+						if got := StatusError(resp, haveToken, now).Error(); got != want {
+							t.Errorf("StatusError(%+v, %v) = %q, want %q", resp, haveToken, got, want)
+						}
+					}
+				}
 			}
-		})
+		}
 	}
 }
 
-func TestHeaders(t *testing.T) {
-	h := Headers("")
-	if _, ok := h["Authorization"]; ok || h["Accept"] != "application/vnd.github+json" {
-		t.Errorf("Headers(\"\") = %v", h)
-	}
-	if got := Headers("tok")["Authorization"]; got != "Bearer tok" {
-		t.Errorf("Authorization = %q", got)
+// Every request asks for the same version of the API, and carries the token
+// only when there is one.
+func TestHeadersCarryTheTokenWhenThereIsOne(t *testing.T) {
+	for _, token := range []string{"", "tok", "ghp_a b"} {
+		want := map[string]string{"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+		if token != "" {
+			want["Authorization"] = "Bearer " + token
+		}
+		if got := Headers(token); !maps.Equal(got, want) {
+			t.Errorf("Headers(%q) = %v, want %v", token, got, want)
+		}
 	}
 }
