@@ -1,7 +1,9 @@
 package npm
 
 import (
-	"reflect"
+	"encoding/json"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,77 +11,141 @@ import (
 	"github.com/iwamot/pkgwhen/internal/release"
 )
 
-func TestURL(t *testing.T) {
-	if got := URL("fastq"); got != "https://registry.npmjs.org/fastq" {
-		t.Errorf("URL = %q", got)
-	}
-	if got := URL("@types/node"); got != "https://registry.npmjs.org/@types%2Fnode" {
-		t.Errorf("URL = %q", got)
-	}
-}
-
-func TestDecode(t *testing.T) {
-	data := []byte(`{
-		"versions": {
-			"1.20.2": {},
-			"1.20.3": {"deprecated": "use 1.21"},
-			"1.21.0-beta.1": {"deprecated": ""},
-			"0.1.0": {"deprecated": true},
-			"0.2.0": {"deprecated": false},
-			"0.3.0": {"deprecated": null},
-			"9.9.9": {}
-		},
-		"time": {
-			"created": "2020-01-01T00:00:00.000Z",
-			"modified": "2026-08-29T11:02:14.000Z",
-			"0.1.0": "2020-01-01T00:00:00.000Z",
-			"0.2.0": "2020-02-01T00:00:00.000Z",
-			"0.3.0": "2020-03-01T00:00:00.000Z",
-			"1.20.2": "2026-08-20T09:00:00.000Z",
-			"1.20.3": "2026-08-29T11:02:14.000Z",
-			"1.21.0-beta.1": "2026-09-01T00:00:00.000Z",
-			"8.8.8": "2021-01-01T00:00:00.000Z"
+// The packument of a package is one path segment under the registry, which
+// reads back as the name, with the "@" of a scope as it is.
+func TestURLHoldsTheNameAsOneSegment(t *testing.T) {
+	for _, name := range []string{"fastq", "@types/node", "a.b-c_d", "@a-b/c.d"} {
+		got := URL(name)
+		segment, ok := strings.CutPrefix(got, "https://registry.npmjs.org/")
+		if back, err := url.PathUnescape(segment); !ok || err != nil || back != name || strings.Contains(segment, "/") {
+			t.Errorf("URL(%q) = %q", name, got)
 		}
-	}`)
-	got, err := Decode(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release.Sort(got)
-	want := []release.Release{
-		{Version: "1.21.0-beta.1", Published: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), Prerelease: true},
-		{Version: "1.20.3", Published: time.Date(2026, 8, 29, 11, 2, 14, 0, time.UTC), Deprecated: true},
-		{Version: "1.20.2", Published: time.Date(2026, 8, 20, 9, 0, 0, 0, time.UTC)},
-		{Version: "0.3.0", Published: time.Date(2020, 3, 1, 0, 0, 0, 0, time.UTC)},
-		{Version: "0.2.0", Published: time.Date(2020, 2, 1, 0, 0, 0, 0, time.UTC)},
-		{Version: "0.1.0", Published: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Deprecated: true},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Decode = %+v, want %+v", got, want)
+		if strings.HasPrefix(name, "@") != strings.HasPrefix(segment, "@") {
+			t.Errorf("URL(%q) = %q changes the @", name, got)
+		}
 	}
 }
 
-func TestDecodeErrors(t *testing.T) {
-	if _, err := Decode([]byte(`[]`)); err == nil {
-		t.Errorf("bad json err = %v", err)
+// prereleaseParts are versions put together from a core, a prerelease part,
+// and build metadata, which may hold a dash of its own.
+var (
+	cores            = []string{"1.20.3", "0.0.0", "10.0.1"}
+	prereleaseParts  = []string{"", "-0", "-beta.1", "-rc-1"}
+	buildMetadata    = []string{"", "+20260906", "+build-1", "+a.b"}
+	deprecatedValues = []struct {
+		raw        string
+		deprecated bool
+	}{
+		{"", false}, {`""`, false}, {"false", false}, {"null", false},
+		{"true", true}, {`"use 1.21"`, true}, {`"false"`, true}, {`" "`, true},
 	}
-	bad := []byte(`{"versions": {"1.0.0": {}}, "time": {"1.0.0": "yesterday"}}`)
-	if _, err := Decode(bad); err == nil || !strings.Contains(err.Error(), "version 1.0.0") {
-		t.Errorf("bad time err = %v", err)
+)
+
+func TestIsPrereleaseLooksOnlyAtThePrereleasePart(t *testing.T) {
+	for _, core := range cores {
+		for _, pre := range prereleaseParts {
+			for _, build := range buildMetadata {
+				if got := IsPrerelease(core + pre + build); got != (pre != "") {
+					t.Errorf("IsPrerelease(%q) = %v", core+pre+build, got)
+				}
+			}
+		}
 	}
 }
 
-func TestIsPrerelease(t *testing.T) {
-	for v, want := range map[string]bool{
-		"1.20.3":           false,
-		"1.21.0-beta.1":    true,
-		"2.0.0-0":          true,
-		"1.0.0+build-1":    false,
-		"1.0.0-rc.1+build": true,
-		"1.0.0+20260906":   false,
-	} {
-		if got := IsPrerelease(v); got != want {
-			t.Errorf("IsPrerelease(%q) = %v, want %v", v, got, want)
+func TestIsDeprecatedReadsWhetherThereIsANotice(t *testing.T) {
+	for _, d := range deprecatedValues {
+		if got := isDeprecated(json.RawMessage(d.raw)); got != d.deprecated {
+			t.Errorf("isDeprecated(%s) = %v", d.raw, got)
+		}
+	}
+}
+
+// A packument gives one release for every version with a publish date,
+// whatever else its time map holds, deprecated when it carries a notice.
+func TestDecodeGivesTheVersionsWithADate(t *testing.T) {
+	stamps := []struct {
+		text string
+		at   time.Time
+	}{
+		{"", time.Time{}}, // not in the time map
+		{"2026-08-29T11:02:14.000Z", time.Date(2026, 8, 29, 11, 2, 14, 0, time.UTC)},
+		{"2020-01-01T00:00:00.123Z", time.Date(2020, 1, 1, 0, 0, 0, 123000000, time.UTC)},
+		{"2020-01-01T09:00:00+09:00", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	type published struct {
+		version map[string]json.RawMessage
+		stamp   string
+		want    release.Release
+	}
+	var all []published
+	for i, d := range deprecatedValues {
+		for j, s := range stamps {
+			pre := prereleaseParts[(i+j)%len(prereleaseParts)]
+			p := published{
+				version: map[string]json.RawMessage{"dist": json.RawMessage("{}")},
+				stamp:   s.text,
+				want:    release.Release{Version: "1." + string(rune('0'+i)) + "." + string(rune('0'+j)) + pre, Published: s.at, Deprecated: d.deprecated, Prerelease: pre != ""},
+			}
+			if d.raw != "" {
+				p.version["deprecated"] = json.RawMessage(d.raw)
+			}
+			all = append(all, p)
+		}
+	}
+	for from := range all {
+		for to := from; to <= len(all); to++ {
+			versions := map[string]map[string]json.RawMessage{}
+			times := map[string]string{"created": "2020-01-01T00:00:00.000Z", "modified": "not a time", "8.8.8": "2021-01-01T00:00:00.000Z"}
+			var want []release.Release
+			for _, p := range all[from:to] {
+				versions[p.want.Version] = p.version
+				if p.stamp != "" {
+					times[p.want.Version] = p.stamp
+					want = append(want, p.want)
+				}
+			}
+			data, err := json.Marshal(map[string]any{"versions": versions, "time": times})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := Decode(data)
+			if err != nil {
+				t.Fatalf("Decode(%s): %v", data, err)
+			}
+			byVersion := func(a, b release.Release) int { return strings.Compare(a.Version, b.Version) }
+			slices.SortFunc(got, byVersion)
+			slices.SortFunc(want, byVersion)
+			if !slices.EqualFunc(got, want, func(a, b release.Release) bool {
+				same := a.Published.Equal(b.Published)
+				a.Published, b.Published = time.Time{}, time.Time{}
+				return same && a == b
+			}) {
+				t.Fatalf("Decode(%s) = %+v, want %+v", data, got, want)
+			}
+		}
+	}
+}
+
+// A date that is not one is an error that names its version, wherever it is
+// among the others, and so is a document that is not a packument.
+func TestDecodeRefusesWhatItCannotRead(t *testing.T) {
+	for _, stamp := range []string{"yesterday", "", "2020-01-01", "2020-13-01T00:00:00Z"} {
+		for _, bad := range []string{"1.0.0", "2.0.0", "3.0.0-rc.1"} {
+			times := map[string]string{"1.0.0": "2020-01-01T00:00:00Z", "2.0.0": "2020-01-01T00:00:00Z", "3.0.0-rc.1": "2020-01-01T00:00:00Z"}
+			times[bad] = stamp
+			data, err := json.Marshal(map[string]any{"versions": map[string]any{"1.0.0": struct{}{}, "2.0.0": struct{}{}, "3.0.0-rc.1": struct{}{}}, "time": times})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := Decode(data); err == nil || !strings.HasPrefix(err.Error(), "version "+bad+": ") {
+				t.Errorf("Decode(%s) = %v, %v; want an error that names %s", data, got, err, bad)
+			}
+		}
+	}
+	for _, data := range []string{"[]", "", "not json", `"x"`, `{"versions": []}`} {
+		if got, err := Decode([]byte(data)); err == nil {
+			t.Errorf("Decode(%s) = %v, want an error", data, got)
 		}
 	}
 }

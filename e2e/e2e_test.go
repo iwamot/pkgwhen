@@ -1,7 +1,7 @@
-// Package e2e exercises the compiled pkgwhen binary as a subprocess. Unit
-// tests in the main package call run() directly; these tests build the
-// actual artifact and verify exit codes and stdout/stderr routing through a
-// real os.Exec boundary. They stay off the network.
+// Package e2e exercises the compiled pkgwhen binary as a subprocess. The
+// other packages test pure functions only; these tests build the actual
+// artifact and verify exit codes and stdout/stderr routing through a real
+// os.Exec boundary. They stay off the network.
 package e2e
 
 import (

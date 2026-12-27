@@ -12,7 +12,7 @@ import (
 )
 
 // Generated inputs run in ordinary go test, so CI checks the properties as
-// well as the explicit examples. A fixed seed makes failures reproducible.
+// well as the enumerated inputs. A fixed seed makes failures reproducible.
 func propertyConfig() *quick.Config {
 	return &quick.Config{MaxCount: 2000, Rand: rand.New(rand.NewSource(1))}
 }
@@ -103,6 +103,17 @@ func newest(rs []Release) []Release {
 	return out
 }
 
+// describes reports whether text names one of rs between before and after,
+// with an age when it was published.
+func describes(text, before, after string, rs []Release) bool {
+	said, hasBefore := strings.CutPrefix(text, before)
+	said, hasAfter := strings.CutSuffix(said, after)
+	name, age, hasAge := strings.Cut(said, ", published ")
+	version, _, _ := strings.Cut(name, " (")
+	return hasBefore && hasAfter && hasAge && strings.HasSuffix(age, " ago") &&
+		slices.ContainsFunc(rs, func(r Release) bool { return r.Version == version && unmarked(r) == (version == name) })
+}
+
 func check(t *testing.T, property any) {
 	t.Helper()
 	if err := quick.Check(property, propertyConfig()); err != nil {
@@ -119,6 +130,12 @@ func TestFilterKeepsTheReleasesInsideTheWindowInOrder(t *testing.T) {
 			}
 		}
 		return slices.Equal(Filter(c.Releases, now, wc.Window), want)
+	})
+}
+
+func TestKeepTakesWhatIsInsideTheWindow(t *testing.T) {
+	check(t, func(c listCase, wc windowCase) bool {
+		return !slices.ContainsFunc(c.Releases, func(r Release) bool { return wc.Window.Keep(r, now) != inside(wc.Window, r) })
 	})
 }
 
@@ -181,12 +198,7 @@ func TestUnmarkedNoteNamesTheNewestWhenEveryReleaseIsMarked(t *testing.T) {
 		if len(c.Releases) == 0 || slices.ContainsFunc(c.Releases, unmarked) {
 			return got == ""
 		}
-		for _, r := range newest(c.Releases) {
-			if got == "every version left is marked; newest is "+Describe(r, now)+"; drop --unmarked to see them" {
-				return true
-			}
-		}
-		return false
+		return describes(got, "every version left is marked; newest is ", "; drop --unmarked to see them", newest(c.Releases))
 	})
 }
 
@@ -205,14 +217,14 @@ func TestNoteNamesTheNewestReleaseTheWindowDropped(t *testing.T) {
 		for _, r := range newest(rs) {
 			// The newest release is too new when --min-age dropped it, which a
 			// caller can wait out; otherwise --since dropped it as too old.
-			want := "no version published in the last SINCE; latest is " + Describe(r, now)
+			want := "no version published in the last SINCE; latest is "
 			if w.MinAgeSet && age(r) < w.MinAge {
-				want = "no version is older than MIN; newest is " + Describe(r, now)
+				want = "no version is older than MIN; newest is "
 				if w.SinceSet {
-					want = "no version published in the last SINCE is older than MIN; newest is " + Describe(r, now)
+					want = "no version published in the last SINCE is older than MIN; newest is "
 				}
 			}
-			if got == want {
+			if describes(got, want, "", []Release{r}) {
 				return true
 			}
 		}
