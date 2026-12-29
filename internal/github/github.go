@@ -92,7 +92,7 @@ func readOne(resp fetch.Response, haveToken bool, now time.Time) (r release.Rele
 func DecodeList(data []byte) ([]release.Release, error) {
 	var docs []doc
 	if err := json.Unmarshal(data, &docs); err != nil {
-		return nil, err
+		return nil, fetch.NotTheDocument(err)
 	}
 	var out []release.Release
 	for _, d := range docs {
@@ -112,7 +112,7 @@ func DecodeList(data []byte) ([]release.Release, error) {
 func DecodeOne(data []byte) (release.Release, error) {
 	var d doc
 	if err := json.Unmarshal(data, &d); err != nil {
-		return release.Release{}, err
+		return release.Release{}, fetch.NotTheDocument(err)
 	}
 	return fromDoc(d)
 }
@@ -126,18 +126,22 @@ func fromDoc(d doc) (release.Release, error) {
 }
 
 // StatusError describes a response that is neither the document nor a 404.
-// A 429 is always a rate limit; a 403 is one only when a header says so,
-// because GitHub answers 403 for a token that lacks access as well. That
-// other 403 is what a scope, an unapproved SSO session, or an IP allow list
-// looks like, and all three are answered at the token, so the message says
-// to look there. A caller with no token sees 200 or 404 instead, so there
-// is nothing to tell them apart from.
+// A 429 is always a rate limit; a 403 is one only when a header or the
+// message says so, because GitHub answers 403 for a token that lacks access
+// as well. That other 403 is what a scope, an unapproved SSO session, or an
+// IP allow list looks like, and all three are answered at the token, so the
+// message says to look there. A 401 is a token that expired or was revoked,
+// which GitHub refuses even for a public repository. With no token sent,
+// neither is about one, and both read as they do for any registry.
 func StatusError(resp fetch.Response, haveToken bool, now time.Time) error {
 	limited := resp.Status == http.StatusTooManyRequests ||
-		(resp.Status == http.StatusForbidden && (resp.RetryAfter != "" || resp.RateLimitRemaining == "0"))
+		(resp.Status == http.StatusForbidden && (resp.RetryAfter != "" || resp.RateLimitRemaining == "0" || saysSecondaryLimit(resp.Body)))
 	if !limited {
-		if resp.Status == http.StatusForbidden {
+		switch {
+		case haveToken && resp.Status == http.StatusForbidden:
 			return errors.New("HTTP 403; the token may lack access to this repository")
+		case haveToken && resp.Status == http.StatusUnauthorized:
+			return errors.New("HTTP 401; the token is not valid or has expired; replace it")
 		}
 		return fetch.StatusError(resp, now)
 	}
@@ -146,6 +150,14 @@ func StatusError(resp fetch.Response, haveToken bool, now time.Time) error {
 		msg += "; set GITHUB_TOKEN or run `gh auth login`"
 	}
 	return errors.New(msg)
+}
+
+// saysSecondaryLimit reports whether the body of a 403 names the secondary
+// rate limit. GitHub documents the message as the one sign that is always
+// there: Retry-After may be missing, and the remaining count is of the
+// primary limit.
+func saysSecondaryLimit(body []byte) bool {
+	return strings.Contains(strings.ToLower(string(body)), "secondary rate limit")
 }
 
 // Headers builds the request headers, adding the token when there is one.

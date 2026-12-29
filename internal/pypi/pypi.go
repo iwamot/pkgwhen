@@ -186,7 +186,7 @@ func readIndex(name string, resp fetch.Response, now time.Time) (rs []release.Re
 func DecodeIndex(name string, data []byte) (rs []release.Release, archived bool, err error) {
 	var idx index
 	if err := json.Unmarshal(data, &idx); err != nil {
-		return nil, false, err
+		return nil, false, fetch.NotTheDocument(err)
 	}
 	type counted struct {
 		file    file

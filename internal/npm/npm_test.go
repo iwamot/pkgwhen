@@ -145,7 +145,8 @@ func TestDecodeGivesTheVersionsWithADate(t *testing.T) {
 }
 
 // A date that is not one is an error that names its version, wherever it is
-// among the others, and so is a document that is not a packument.
+// among the others, and so is a document that is not a packument, which
+// says what to do next.
 func TestDecodeRefusesWhatItCannotRead(t *testing.T) {
 	for _, stamp := range []string{"yesterday", "", "2020-01-01", "2020-13-01T00:00:00Z"} {
 		for _, bad := range []string{"1.0.0", "2.0.0", "3.0.0-rc.1"} {
@@ -160,9 +161,9 @@ func TestDecodeRefusesWhatItCannotRead(t *testing.T) {
 			}
 		}
 	}
-	for _, data := range []string{"[]", "", "not json", `"x"`, `{"versions": []}`} {
-		if got, _, err := Decode([]byte(data)); err == nil {
-			t.Errorf("Decode(%s) = %v, want an error", data, got)
+	for _, data := range []string{"[]", "", "not json", "<!DOCTYPE html>", `"x"`, `{"versions": []}`} {
+		if got, _, err := Decode([]byte(data)); err == nil || !strings.HasSuffix(err.Error(), "; check the network, then retry") {
+			t.Errorf("Decode(%s) = %v, %v; want an error with the next step", data, got, err)
 		}
 	}
 }

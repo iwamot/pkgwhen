@@ -416,7 +416,8 @@ func TestDecodeIndexReadsWhetherTheProjectIsArchived(t *testing.T) {
 
 // A file that counts and has a date that is not one is an error that names
 // it, wherever it is among the others. So is a yanked field that is neither a
-// boolean nor a reason, and a document that is not an index.
+// boolean nor a reason, and a document that is not an index, which says what
+// to do next.
 func TestDecodeIndexRefusesWhatItCannotRead(t *testing.T) {
 	good := publishedFiles[:4]
 	for at := range len(good) + 1 {
@@ -433,9 +434,9 @@ func TestDecodeIndexRefusesWhatItCannotRead(t *testing.T) {
 			}
 		}
 	}
-	for _, data := range []string{"", "not json", "[]", `{"files": {}}`} {
-		if got, _, err := DecodeIndex("pkg", []byte(data)); err == nil {
-			t.Errorf("DecodeIndex(%s) = %v, want an error", data, got)
+	for _, data := range []string{"", "not json", "<!DOCTYPE html>", "[]", `{"files": {}}`} {
+		if got, _, err := DecodeIndex("pkg", []byte(data)); err == nil || !strings.HasSuffix(err.Error(), "; check the network, then retry") {
+			t.Errorf("DecodeIndex(%s) = %v, %v; want an error with the next step", data, got, err)
 		}
 	}
 }

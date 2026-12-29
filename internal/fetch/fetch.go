@@ -89,6 +89,13 @@ func StatusError(resp Response, now time.Time) error {
 	return fmt.Errorf("unexpected HTTP %d; retry once, and if it persists the registry is rejecting the request", resp.Status)
 }
 
+// NotTheDocument words a 200 whose body is not the document asked for, given
+// why it could not be read. A proxy's or a login page comes back that way,
+// and so does a registry that answers with an empty body for a moment.
+func NotTheDocument(err error) error {
+	return fmt.Errorf("HTTP 200 without the registry's document: %w; check the network, then retry", err)
+}
+
 // RateLimited says how long to wait. GitHub sends Retry-After for the
 // short-term limit and X-RateLimit-Reset for the hourly one, so whichever
 // arrived decides the wording; with neither, or with a reset that has
