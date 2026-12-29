@@ -298,6 +298,9 @@ func Line(r Release, now time.Time) string {
 // with awk; the wording is a sentence with its remediation, like the rest
 // of the lines there.
 func More(n int) string {
+	if n == 1 {
+		return "1 more version; pass -n N or --all to see it"
+	}
 	return fmt.Sprintf("%d more versions; pass -n N or --all to see them", n)
 }
 
