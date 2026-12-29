@@ -14,12 +14,19 @@ import (
 )
 
 // The packument of a package is one path segment under the registry, which
-// reads back as the name, with the "@" of a scope as it is.
+// reads back as the name, with the "@" of a scope as it is. A name npm does not
+// allow is held whole too, so that it is not taken for a shorter one.
 func TestURLHoldsTheNameAsOneSegment(t *testing.T) {
-	for _, name := range []string{"fastq", "@types/node", "a.b-c_d", "@a-b/c.d"} {
+	names := []string{"fastq", "@types/node", "a.b-c_d", "@a-b/c.d"}
+	for _, name := range slices.Clone(names) {
+		for _, end := range []string{"#x", "?x=1", "%20", "%zz", "%", " ", "/", "/x", "\\", "~)('!*", "日本語"} {
+			names = append(names, name+end)
+		}
+	}
+	for _, name := range names {
 		got := URL(name)
 		segment, ok := strings.CutPrefix(got, "https://registry.npmjs.org/")
-		if back, err := url.PathUnescape(segment); !ok || err != nil || back != name || strings.Contains(segment, "/") {
+		if back, err := url.PathUnescape(segment); !ok || err != nil || back != name || strings.ContainsAny(segment, "/?#") {
 			t.Errorf("URL(%q) = %q", name, got)
 		}
 		if strings.HasPrefix(name, "@") != strings.HasPrefix(segment, "@") {

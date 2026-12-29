@@ -2,6 +2,7 @@ package pypi
 
 import (
 	"encoding/json"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,21 @@ func TestIndexURLIsTheSameForEverySpelling(t *testing.T) {
 						t.Errorf("IndexURL(%q) = %q, want %q", spelling, got, want)
 					}
 				}
+			}
+		}
+	}
+}
+
+// A name PyPI does not allow is one path segment that reads back whole, so that
+// it is not taken for a shorter one.
+func TestIndexURLHoldsTheNameAsOneSegment(t *testing.T) {
+	for _, name := range []string{"requests", "my-project"} {
+		for _, end := range []string{"", "#x", "?x=1", "%20", "%zz", "%", " ", "/", "/x", "@", "日本語"} {
+			got := IndexURL(name + end)
+			rest, underIndex := strings.CutPrefix(got, "https://pypi.org/simple/")
+			segment, ended := strings.CutSuffix(rest, "/")
+			if back, err := url.PathUnescape(segment); !underIndex || !ended || err != nil || back != name+end || strings.ContainsAny(segment, "/?#") {
+				t.Errorf("IndexURL(%q) = %q", name+end, got)
 			}
 		}
 	}

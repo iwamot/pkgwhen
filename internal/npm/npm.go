@@ -9,6 +9,7 @@ package npm
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -26,9 +27,11 @@ type packument struct {
 }
 
 // URL is the packument endpoint. A scoped name keeps its "@" and has its
-// "/" encoded, which is the form the registry documents.
+// "/" encoded, which is the form the registry documents. The rest is escaped
+// with it, because a "#" or a "?" would otherwise end the path and ask for a
+// shorter name that may exist.
 func URL(name string) string {
-	return "https://registry.npmjs.org/" + strings.ReplaceAll(name, "/", "%2F")
+	return "https://registry.npmjs.org/" + url.PathEscape(name)
 }
 
 // readPackument turns the answer for a package into releases. found is false
