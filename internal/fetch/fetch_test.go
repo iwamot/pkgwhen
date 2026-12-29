@@ -1,6 +1,7 @@
 package fetch
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -40,6 +41,18 @@ func TestNextLinkFindsTheNextPageAmongTheLinks(t *testing.T) {
 			if got := NextLink(header); got != want {
 				t.Errorf("NextLink(%q) = %q, want %q", header, got, want)
 			}
+		}
+	}
+}
+
+// A 200 that is not the document says that, why, and what to do next, and
+// keeps the cause.
+func TestNotTheDocumentSaysTheCauseAndTheNextStep(t *testing.T) {
+	for _, cause := range []error{errors.New("unexpected end of JSON input"), errors.New("a: b")} {
+		got := NotTheDocument(cause)
+		want := "HTTP 200 without the registry's document: " + cause.Error() + "; check the network, then retry"
+		if got.Error() != want || !errors.Is(got, cause) {
+			t.Errorf("NotTheDocument(%v) = %q, want %q", cause, got, want)
 		}
 	}
 }

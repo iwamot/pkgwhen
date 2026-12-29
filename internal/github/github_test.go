@@ -190,20 +190,21 @@ func TestDecodeOneReadsAReleaseAsAListDoes(t *testing.T) {
 }
 
 // anotherShape are documents that are neither a release nor a page of them.
-var anotherShape = []string{"", "not json", `"x"`, "1", `[1]`, `{"tag_name": 1}`}
+// Each is an error that says what to do next.
+var anotherShape = []string{"", "not json", "<!DOCTYPE html>", `"x"`, "1", `[1]`, `{"tag_name": 1}`}
 
 func TestDecodeListRefusesAnotherDocument(t *testing.T) {
 	for _, data := range append(slices.Clone(anotherShape), "{}", releaseDocs[0].data) {
-		if got, err := DecodeList([]byte(data)); err == nil {
-			t.Errorf("DecodeList(%s) = %v, want an error", data, got)
+		if got, err := DecodeList([]byte(data)); err == nil || !strings.HasSuffix(err.Error(), "; check the network, then retry") {
+			t.Errorf("DecodeList(%s) = %v, %v; want an error with the next step", data, got, err)
 		}
 	}
 }
 
 func TestDecodeOneRefusesAnotherDocument(t *testing.T) {
 	for _, data := range append(slices.Clone(anotherShape), "[]", "["+releaseDocs[0].data+"]") {
-		if got, err := DecodeOne([]byte(data)); err == nil {
-			t.Errorf("DecodeOne(%s) = %v, want an error", data, got)
+		if got, err := DecodeOne([]byte(data)); err == nil || !strings.HasSuffix(err.Error(), "; check the network, then retry") {
+			t.Errorf("DecodeOne(%s) = %v, %v; want an error with the next step", data, got, err)
 		}
 	}
 }
@@ -229,16 +230,30 @@ func TestFromDocNeedsATime(t *testing.T) {
 	}
 }
 
-// A limit is a 429, or a 403 whose headers say so. It says the wait, and that
-// a token raises the limit when there is none. A 403 that is not a limit
-// points at the token, and every other status reads as it does for any
-// registry.
+// errorBodies are bodies GitHub documents or sends with a 401 or a 403, one
+// that stands for a page from something on the way, and whether each names
+// the secondary limit.
+var errorBodies = map[string]bool{
+	"": false,
+	"<html><title>403 Forbidden</title></html>":                                                                        false,
+	`{"message": "Bad credentials", "documentation_url": "https://docs.github.com/rest", "status": "401"}`:             false,
+	`{"message": "Resource protected by organization SAML enforcement."}`:                                              false,
+	`{"message": "Repository access blocked", "block": {"reason": "tos"}}`:                                             false,
+	`{"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`:         true,
+	`{"message": "You have exceeded a secondary rate limit and have been temporarily blocked from content creation."}`: true,
+}
+
+// A limit is a 429, or a 403 whose headers or message say so. It says the
+// wait, and that a token raises the limit when there is none. Another 403 and
+// a 401 point at the token when one was sent, and every other answer reads as
+// it does for any registry.
 func TestStatusErrorTellsALimitFromATokenWithoutAccess(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	epoch := func(d time.Duration) string { return strconv.FormatInt(now.Add(d).Unix(), 10) }
 	others := map[int]string{
 		400: "unexpected HTTP 400; retry once, and if it persists the registry is rejecting the request",
 		401: "unexpected HTTP 401; retry once, and if it persists the registry is rejecting the request",
+		403: "unexpected HTTP 403; retry once, and if it persists the registry is rejecting the request",
 		451: "unexpected HTTP 451; retry once, and if it persists the registry is rejecting the request",
 		500: "HTTP 500; the registry is failing, retry later",
 		503: "HTTP 503; the registry is failing, retry later",
@@ -247,26 +262,31 @@ func TestStatusErrorTellsALimitFromATokenWithoutAccess(t *testing.T) {
 		for _, after := range []string{"", "30", "Wed, 21 Oct 2026 07:28:00 GMT"} {
 			for _, remaining := range []string{"", "0", "12"} {
 				for _, reset := range []string{"", "soon", epoch(12 * time.Minute), epoch(-time.Minute)} {
-					for _, haveToken := range []bool{false, true} {
-						want := "rate limited; wait at least a minute"
-						switch {
-						case after == "30":
-							want = "rate limited; retry after 30s"
-						case remaining == "0" && reset == epoch(12*time.Minute):
-							want = "rate limited for 12m"
-						}
-						if !haveToken {
-							want += "; set GITHUB_TOKEN or run `gh auth login`"
-						}
-						switch {
-						case status == 403 && after == "" && remaining != "0":
-							want = "HTTP 403; the token may lack access to this repository"
-						case others[status] != "":
-							want = others[status]
-						}
-						resp := fetch.Response{Status: status, RetryAfter: after, RateLimitRemaining: remaining, RateLimitReset: reset}
-						if got := StatusError(resp, haveToken, now).Error(); got != want {
-							t.Errorf("StatusError(%+v, %v) = %q, want %q", resp, haveToken, got, want)
+					for body, secondary := range errorBodies {
+						for _, haveToken := range []bool{false, true} {
+							want := "rate limited; wait at least a minute"
+							switch {
+							case after == "30":
+								want = "rate limited; retry after 30s"
+							case remaining == "0" && reset == epoch(12*time.Minute):
+								want = "rate limited for 12m"
+							}
+							if !haveToken {
+								want += "; set GITHUB_TOKEN or run `gh auth login`"
+							}
+							switch {
+							case status == 403 && (after != "" || remaining == "0" || secondary):
+							case status == 403 && haveToken:
+								want = "HTTP 403; the token may lack access to this repository"
+							case status == 401 && haveToken:
+								want = "HTTP 401; the token is not valid or has expired; replace it"
+							case others[status] != "":
+								want = others[status]
+							}
+							resp := fetch.Response{Status: status, Body: []byte(body), RetryAfter: after, RateLimitRemaining: remaining, RateLimitReset: reset}
+							if got := StatusError(resp, haveToken, now).Error(); got != want {
+								t.Errorf("StatusError(%+v, %v) with %q = %q, want %q", resp, haveToken, body, got, want)
+							}
 						}
 					}
 				}

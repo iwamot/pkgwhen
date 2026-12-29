@@ -56,7 +56,7 @@ func readPackument(resp fetch.Response, now time.Time) (rs []release.Release, fo
 func Decode(data []byte) (out []release.Release, published bool, err error) {
 	var p packument
 	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, false, err
+		return nil, false, fetch.NotTheDocument(err)
 	}
 	if _, gone := p.Time["unpublished"]; gone && len(p.Versions) == 0 {
 		return nil, false, nil
