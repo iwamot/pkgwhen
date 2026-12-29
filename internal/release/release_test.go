@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -239,6 +240,68 @@ func TestJSONReadsBackAsTheReleases(t *testing.T) {
 					t.Fatalf("JSON(%v) has %v, want %v", rs, versions[i], want)
 				}
 			}
+		}
+	}
+}
+
+// A table of several packages is each one's own table with its name in front,
+// in columns that line up, and an empty package takes no row.
+func TestTablesPutTheNameInFrontOfEachRow(t *testing.T) {
+	rs := releasesOf(samples())
+	names := [][2]string{{"pypi", "a"}, {"npm", "@types/node"}, {"github-releases", "o/r"}}
+	for size := 0; size <= len(names); size++ {
+		for each := 0; each <= 3; each++ {
+			var ls []Listing
+			want := []string{"PACKAGE VERSION PUBLISHED AGE"}
+			for i, name := range names[:size] {
+				l := Listing{Registry: name[0], Name: name[1], Releases: rs[i : i+each]}
+				ls = append(ls, l)
+				for _, row := range strings.Split(Table(l.Releases, now), "\n")[1 : each+1] {
+					want = append(want, name[0]+":"+name[1]+" "+strings.Join(strings.Fields(row), " "))
+				}
+			}
+			lines := strings.Split(strings.TrimSuffix(Tables(ls, now), "\n"), "\n")
+			var got []string
+			for _, line := range lines {
+				got = append(got, strings.Join(strings.Fields(line), " "))
+				// The dates begin under their header.
+				if at := strings.Index(lines[0], "PUBLISHED"); line[at-2:at] != "  " || line[at] == ' ' || strings.HasSuffix(line, " ") {
+					t.Errorf("Tables(%v) has %q out of line", ls, line)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("Tables(%v) has %q, want %q", ls, got, want)
+			}
+		}
+	}
+}
+
+// The document of several packages holds each one's own document.
+func TestJSONsHoldTheDocumentOfEach(t *testing.T) {
+	rs := releasesOf(samples())
+	for size := 0; size <= 3; size++ {
+		ls := []Listing{}
+		want := []any{}
+		for i := range size {
+			l := Listing{Registry: "npm", Name: strconv.Itoa(i), Releases: rs[:i], More: i}
+			ls = append(ls, l)
+			var d any
+			if err := json.Unmarshal([]byte(JSON(l.Registry, l.Name, l.Releases, l.More, now)), &d); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, d)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(JSONs(ls, now)), &got); err != nil || !reflect.DeepEqual(got, map[string]any{"packages": want}) {
+			t.Fatalf("JSONs(%v) = %v, %v; want %v", ls, got, err, want)
+		}
+	}
+}
+
+func TestMoreOfSeveralAgreesWithTheirNumber(t *testing.T) {
+	for n, want := range map[int]string{1: "1 package has", 2: "2 packages have", 30: "30 packages have"} {
+		if got := MoreOfSeveral(n); got != want+" more versions; pass -n N or --all to see them" {
+			t.Errorf("MoreOfSeveral(%d) = %q", n, got)
 		}
 	}
 }

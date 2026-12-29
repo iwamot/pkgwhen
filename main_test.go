@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"runtime/debug"
@@ -111,7 +112,7 @@ func TestParseArgsReadsWhatTheUnitsSay(t *testing.T) {
 				u.set(&want)
 			}
 			if u.spec.Name != "" {
-				want.spec = u.spec
+				want.specs = append(want.specs, u.spec)
 			}
 			if len(u.argv) > 0 && !strings.HasPrefix(u.argv[0], "-") {
 				specs = append(specs, u.argv[0])
@@ -119,13 +120,13 @@ func TestParseArgsReadsWhatTheUnitsSay(t *testing.T) {
 		}
 		w := want.window
 		switch {
-		case len(specs) > 1:
-			wrong = append(wrong, fmt.Sprintf("one package per call, got %q and %q", specs[0], specs[1]))
+		case len(specs) > 1 && slices.Contains(specs, "npm:@types/node@22.0.0"):
+			wrong = append(wrong, "npm:@types/node@22.0.0: @VERSION takes one package per call; drop the @VERSION or ask for it on its own")
 		case len(specs) == 0:
 			if !want.showHelp && !want.showVersion && !want.showInstructions {
 				wrong = append(wrong, "no package given; want REGISTRY:NAME[@VERSION]")
 			}
-		case want.spec.Version != "":
+		case len(want.specs) == 1 && want.specs[0].Version != "":
 			if len(dead) > 0 {
 				wrong = append(wrong, deadMessage(inHelpOrder(dead)))
 			}
@@ -143,12 +144,12 @@ func TestParseArgsReadsWhatTheUnitsSay(t *testing.T) {
 			t.Fatalf("parseArgs changed %q to %q", given, argv)
 		}
 		if len(wrong) == 0 {
-			if err != nil || got != want {
+			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("parseArgs(%q) = %+v, %v; want %+v", argv, got, err, want)
 			}
 			continue
 		}
-		if err == nil || !slices.Contains(wrong, err.Error()) || got != (cliArgs{}) {
+		if err == nil || !slices.Contains(wrong, err.Error()) || !reflect.DeepEqual(got, cliArgs{}) {
 			t.Fatalf("parseArgs(%q) = %+v, %v; want one of %q", argv, got, err, wrong)
 		}
 	}
@@ -283,8 +284,8 @@ func TestInfoTextAnswersTheFirstOptionAlone(t *testing.T) {
 		}
 		for _, rest := range []cliArgs{
 			{},
-			{limit: 20, spec: spec.Spec{Registry: "npm", Name: "foo"}},
-			{asJSON: true, unmarked: true, spec: spec.Spec{Registry: "pypi", Name: "foo", Version: "1.0"}},
+			{limit: 20, specs: []spec.Spec{{Registry: "npm", Name: "foo"}}},
+			{asJSON: true, unmarked: true, specs: []spec.Spec{{Registry: "pypi", Name: "foo", Version: "1.0"}}},
 		} {
 			if got := infoText(rest, version); got != "" {
 				t.Errorf("infoText(%+v, %q) = %q, want nothing", rest, version, got)
@@ -574,11 +575,12 @@ func TestListOutcomeShowsTheNewestThatMatchAndExplainsTheRest(t *testing.T) {
 					case len(want) == 0:
 						reasons = []string{"every version left is marked; newest is " + described[inWindow[0]]}
 					}
-					a := cliArgs{spec: spec.Spec{Registry: "npm", Name: "foo"}, limit: limit, window: w, unmarked: unmarked}
+					a := cliArgs{limit: limit, window: w, unmarked: unmarked}
+					r := answer{spec: spec.Spec{Registry: "npm", Name: "foo"}, releases: rs, found: true}
 					saved := slices.Clone(rs)
-					table := listOutcome(a, rs, true, now, false)
+					table := listOutcome(a, r, now, false)
 					a.asJSON = true
-					document := listOutcome(a, rs, true, now, false)
+					document := listOutcome(a, r, now, false)
 					if !slices.Equal(rs, saved) {
 						t.Fatalf("listOutcome changed %v to %v", saved, rs)
 					}
@@ -679,13 +681,12 @@ func TestNotFoundSaysWhatToDoNext(t *testing.T) {
 func TestOneOutcomeTellsAMissingVersionFromAMissingPackage(t *testing.T) {
 	eachMissing(func(s spec.Spec, others []release.Release, haveToken, archived bool) {
 		for _, asJSON := range []bool{false, true} {
-			a := cliArgs{spec: s, asJSON: asJSON}
 			want := outcome{stderr: []string{noVersion(s, others, archived)}, code: 1}
-			if got := oneOutcome(a, release.Release{}, lookupNoVersion, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
+			if got := oneOutcome(s, asJSON, release.Release{}, lookupNoVersion, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
 				t.Fatalf("oneOutcome(%s) = %+v, want %+v", s, got, want)
 			}
 			want = outcome{stderr: []string{noPackage(s, haveToken)}, code: 4}
-			if got := oneOutcome(a, release.Release{}, lookupNoPackage, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
+			if got := oneOutcome(s, asJSON, release.Release{}, lookupNoPackage, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
 				t.Fatalf("oneOutcome(%s) = %+v, want %+v", s, got, want)
 			}
 		}
@@ -699,9 +700,9 @@ func TestListOutcomeOfAMissingPackage(t *testing.T) {
 		for _, w := range windows {
 			for _, haveToken := range []bool{false, true} {
 				for _, flag := range []bool{false, true} {
-					a := cliArgs{spec: m.s, window: w, limit: 20, asJSON: flag, unmarked: !flag}
+					a := cliArgs{window: w, limit: 20, asJSON: flag, unmarked: !flag}
 					want := outcome{stderr: []string{noPackage(m.s, haveToken)}, code: 4}
-					if got := listOutcome(a, nil, false, now, haveToken); !reflect.DeepEqual(got, want) {
+					if got := listOutcome(a, answer{spec: m.s}, now, haveToken); !reflect.DeepEqual(got, want) {
 						t.Fatalf("listOutcome(%+v) = %+v, want %+v", a, got, want)
 					}
 				}
@@ -714,15 +715,126 @@ func TestListOutcomeOfAMissingPackage(t *testing.T) {
 // holds it alone, with nothing on stderr.
 func TestOneOutcomePrintsTheVersionFound(t *testing.T) {
 	for _, r := range pool {
-		a := cliArgs{spec: spec.Spec{Registry: "npm", Name: "foo", Version: r.Version}}
-		line := oneOutcome(a, r, lookupFound, nil, now, false, false)
+		s := spec.Spec{Registry: "npm", Name: "foo", Version: r.Version}
+		line := oneOutcome(s, false, r, lookupFound, nil, now, false, false)
 		if line.stderr != nil || line.code != 0 || strings.Count(line.stdout, "\n") != 1 || !strings.HasPrefix(line.stdout, r.Version+"  ") {
 			t.Errorf("oneOutcome(%v) = %+v", r, line)
 		}
-		a.asJSON = true
-		document := oneOutcome(a, r, lookupFound, nil, now, false, false)
+		document := oneOutcome(s, true, r, lookupFound, nil, now, false, false)
 		if got, more := versionsIn(t, document.stdout); !slices.Equal(got, []string{r.Version}) || more != 0 || document.stderr != nil || document.code != 0 {
 			t.Errorf("oneOutcome(%v) as JSON = %+v", r, document)
+		}
+	}
+}
+
+// answers are what the registries may say about a package, with a name that
+// tells them apart.
+func answers() []answer {
+	named := func(registry, name string, rs []release.Release) answer {
+		return answer{spec: spec.Spec{Registry: registry, Name: name}, releases: rs, found: true}
+	}
+	return []answer{
+		named("npm", "@a/several", pool),
+		named("pypi", "one", pool[:1]),
+		named("github-releases", "o/empty", nil),
+		{spec: spec.Spec{Registry: "pypi", Name: "missing"}},
+		{spec: spec.Spec{Registry: "npm", Name: "unreachable"}, err: errors.New("npm is failing; retry later")},
+	}
+}
+
+// A failure is worded with the package it is about, and an answer, even one
+// with no versions, is none.
+func TestFailureTellsWhatToFixFromWhatToRetry(t *testing.T) {
+	for _, r := range answers() {
+		for _, haveToken := range []bool{false, true} {
+			line, code := failure(r, now, haveToken)
+			want, wantCode := "", 0
+			switch r.spec.Name {
+			case "missing":
+				want, wantCode = noPackage(r.spec, haveToken), 4
+			case "unreachable":
+				want, wantCode = "npm:unreachable: npm is failing; retry later", 3
+			}
+			if line != want || code != wantCode {
+				t.Errorf("failure(%v) = %q, %d; want %q, %d", r.spec, line, code, want, wantCode)
+			}
+		}
+	}
+}
+
+// Of every two or three packages, each shows what it shows alone, in the
+// order given: the same rows behind its name, the same object in the
+// packages array, and the same reasons on stderr behind its name. When any
+// of them fails there is nothing on stdout and every failure on stderr, and
+// one that is missing decides the exit code.
+func TestListsOutcomeShowsEachAsAlone(t *testing.T) {
+	all := answers()
+	var groups [][]answer
+	for _, a := range all {
+		for _, b := range all {
+			groups = append(groups, []answer{a, b})
+			for _, c := range all {
+				groups = append(groups, []answer{a, b, c})
+			}
+		}
+	}
+	for _, rs := range groups {
+		for _, w := range windows {
+			for _, unmarked := range []bool{false, true} {
+				for _, limit := range []int{0, 1, 20} {
+					a := cliArgs{window: w, unmarked: unmarked, limit: limit}
+					asJSON := a
+					asJSON.asJSON = true
+					table, document := listsOutcome(a, rs, now, false), listsOutcome(asJSON, rs, now, false)
+
+					var rows, reasons, failures []string
+					var packages []any
+					code, cut := 0, 0
+					for _, r := range rs {
+						alone, one := listOutcome(a, r, now, false), listOutcome(asJSON, r, now, false)
+						if alone.code != 0 {
+							failures = append(failures, alone.stderr...)
+							code = max(code, alone.code)
+							continue
+						}
+						for _, line := range strings.Split(strings.TrimSuffix(alone.stdout, "\n"), "\n")[1:] {
+							rows = append(rows, strings.Join(append([]string{r.spec.String()}, strings.Fields(line)...), " "))
+						}
+						for _, reason := range one.stderr {
+							reasons = append(reasons, r.spec.String()+": "+reason)
+						}
+						if len(alone.stderr) > len(one.stderr) {
+							cut++
+						}
+						var d any
+						if err := json.Unmarshal([]byte(one.stdout), &d); err != nil {
+							t.Fatal(err)
+						}
+						packages = append(packages, d)
+					}
+					if code != 0 {
+						want := outcome{stderr: failures, code: code}
+						if !reflect.DeepEqual(table, want) || !reflect.DeepEqual(document, want) {
+							t.Fatalf("%v: %+v and %+v, want %+v", rs, table, document, want)
+						}
+						continue
+					}
+					var got struct{ Packages []any }
+					if err := json.Unmarshal([]byte(document.stdout), &got); err != nil || !reflect.DeepEqual(got.Packages, packages) || !slices.Equal(document.stderr, reasons) || document.code != 0 {
+						t.Fatalf("%v, %+v: %+v, want %v and %q", rs, asJSON, document, packages, reasons)
+					}
+					if cut > 0 {
+						reasons = append(reasons, release.MoreOfSeveral(cut))
+					}
+					var shown []string
+					for _, line := range strings.Split(strings.TrimSuffix(table.stdout, "\n"), "\n")[1:] {
+						shown = append(shown, strings.Join(strings.Fields(line), " "))
+					}
+					if !slices.Equal(shown, rows) || !slices.Equal(table.stderr, reasons) || table.code != 0 {
+						t.Fatalf("%v, %+v: %+v, want %q and %q", rs, a, table, rows, reasons)
+					}
+				}
+			}
 		}
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iwamot/pkgwhen/internal/github"
@@ -39,28 +41,34 @@ const defaultLimit = 20
 const helpText = `pkgwhen — list a package's versions with the date each was published.
 
 Usage:
-  pkgwhen [options] REGISTRY:NAME[@VERSION]
+  pkgwhen [options] REGISTRY:NAME...
+  pkgwhen [--json] REGISTRY:NAME@VERSION
 
 Examples:
   pkgwhen pypi:openai-agents
+  pkgwhen pypi:openai-agents npm:typescript --min-age 1d --unmarked -n 1
   pkgwhen npm:@types/node@22.0.0
   pkgwhen github-releases:aubepkg/aube --since 30d
 
 REGISTRY is pypi, npm, or github-releases. NAME is the package name, or
 OWNER/REPO for GitHub. Versions are printed newest first by publish date,
 at most 20 unless -n or --all is given; the two contradict each other and
-are not accepted together. With @VERSION, only that version is printed,
-with the time of day, and the options that narrow a list are refused
-rather than ignored.
+are not accepted together. With several packages, one table holds them in
+the order given, with a PACKAGE column, and the options apply to each; if
+any of them fails, stderr names every one that did and nothing is printed.
+With @VERSION, only that version is printed, with the time of day; it takes
+one package, and the options that narrow a list are refused rather than
+ignored.
 
 Options:
   --min-age DUR   only versions published at least DUR ago (1d, 36h, 2w)
   --since DUR     only versions published within the last DUR
                   (--min-age keeps the older side, --since the newer side)
   --unmarked      omit versions marked yanked, deprecated, or pre
-  -n N            print at most N versions (default 20)
+  -n N            print at most N versions of a package (default 20)
   --all           print every version
-  --json          print JSON: an object with a versions array and ISO 8601 timestamps
+  --json          print JSON: an object with a versions array and ISO 8601 timestamps,
+                  or with several packages, a packages array of such objects
                   see README Compatibility for the field contract
   -h, --help      show this help
   -v, --version   show the version
@@ -80,15 +88,17 @@ Exit codes:
   1  the version given with @VERSION does not exist
   2  usage error: fix the flags or the argument
   3  registry error: check the token or the network, then retry
-  4  the package, or the repository on GitHub, does not exist
+  4  the package, or the repository on GitHub, does not exist; with several
+     packages, this code goes before 3
 `
 
 // instructionsText is the paragraph a coding agent needs in order to use
-// pkgwhen: when to reach for it, the argument forms, what a mark means for
+// pkgwhen: when to reach for it, the argument forms, that one call takes
+// several packages, what a mark means for
 // the agent's own expectations, and what exit 1 means. Which marks exist is
 // in --help and in the rows, so only what to do about one is here.
 // README.md quotes it verbatim.
-const instructionsText = "To find which versions of a package exist and when each was published, use `pkgwhen` instead of curl and an ad-hoc script: `pkgwhen pypi:NAME`, `pkgwhen npm:NAME`, or `pkgwhen github-releases:OWNER/REPO`. Add `@VERSION` to print one version on its own; it cannot be combined with the options that narrow a list. To narrow a list, use `--min-age 1d` for versions old enough to pass a one-day release age, or `--since 30d` for versions published in the last 30 days. A mark means dependency updaters usually skip that version, so a newer marked version is not a reason to expect a PR; add `--unmarked` to leave marked versions out. Exit 1 means the version does not exist (yet), so rerun while it exits 1 unless stderr says the PyPI project is archived; when waiting for the first release of a new package whose name you have checked, rerun on exit 4 too; on any other exit code, stop and read stderr. On exit 0, stderr says why a table is empty or cut short.\n"
+const instructionsText = "To find which versions of a package exist and when each was published, use `pkgwhen` instead of curl and an ad-hoc script: `pkgwhen pypi:NAME`, `pkgwhen npm:NAME`, or `pkgwhen github-releases:OWNER/REPO`. To look up several packages, give them all in one call instead of a loop; add `-n 1` for one row each. Add `@VERSION` to print one version on its own; it takes one package and cannot be combined with the options that narrow a list. To narrow a list, use `--min-age 1d` for versions old enough to pass a one-day release age, or `--since 30d` for versions published in the last 30 days. A mark means dependency updaters usually skip that version, so a newer marked version is not a reason to expect a PR; add `--unmarked` to leave marked versions out. Exit 1 means the version does not exist (yet), so rerun while it exits 1 unless stderr says the PyPI project is archived; when waiting for the first release of a new package whose name you have checked, rerun on exit 4 too; on any other exit code, stop and read stderr. On exit 0, stderr says why a table is empty or cut short.\n"
 
 type cliArgs struct {
 	showHelp         bool
@@ -98,7 +108,7 @@ type cliArgs struct {
 	limit            int
 	asJSON           bool
 	unmarked         bool
-	spec             spec.Spec
+	specs            []spec.Spec
 }
 
 // deadOptionsError words the refusal for options that have no effect next to
@@ -114,7 +124,6 @@ func deadOptionsError(names []string) error {
 
 func parseArgs(argv []string) (cliArgs, error) {
 	a := cliArgs{limit: defaultLimit}
-	haveSpec := false
 	var limitGiven, allGiven bool
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
@@ -163,14 +172,19 @@ func parseArgs(argv []string) (cliArgs, error) {
 			if strings.HasPrefix(arg, "-") {
 				return cliArgs{}, fmt.Errorf("unknown flag %q; run `pkgwhen --help` for the options", arg)
 			}
-			if haveSpec {
-				return cliArgs{}, fmt.Errorf("one package per call, got %q and %q", a.spec, arg)
-			}
 			s, err := spec.Parse(arg)
 			if err != nil {
 				return cliArgs{}, err
 			}
-			a.spec, haveSpec = s, true
+			a.specs = append(a.specs, s)
+		}
+	}
+	haveSpec := len(a.specs) > 0
+	if len(a.specs) > 1 {
+		for _, s := range a.specs {
+			if s.Version != "" {
+				return cliArgs{}, fmt.Errorf("%s: @VERSION takes one package per call; drop the @VERSION or ask for it on its own", s)
+			}
 		}
 	}
 	if !haveSpec && !a.showHelp && !a.showVersion && !a.showInstructions {
@@ -181,7 +195,7 @@ func parseArgs(argv []string) (cliArgs, error) {
 	// nothing to do with the window the caller asked for, and would freeze
 	// that answer into the contract; refusing leaves room to give the pair a
 	// meaning later, such as a release-age check on a single version.
-	if a.spec.Version != "" {
+	if haveSpec && a.specs[0].Version != "" {
 		var dead []string
 		if a.window.MinAgeSet {
 			dead = append(dead, "--min-age")
@@ -409,49 +423,109 @@ type outcome struct {
 
 // oneOutcome answers @VERSION. A version not found prints nothing to
 // stdout, so a caller reading it never mistakes the message for the line.
-func oneOutcome(a cliArgs, r release.Release, kind lookup, others []release.Release, now time.Time, haveToken, archived bool) outcome {
+func oneOutcome(s spec.Spec, asJSON bool, r release.Release, kind lookup, others []release.Release, now time.Time, haveToken, archived bool) outcome {
 	switch kind {
 	case lookupNoVersion:
-		return outcome{stderr: []string{notFound(a.spec, kind, others, now, haveToken, archived)}, code: exitNoVersion}
+		return outcome{stderr: []string{notFound(s, kind, others, now, haveToken, archived)}, code: exitNoVersion}
 	case lookupNoPackage:
-		return outcome{stderr: []string{notFound(a.spec, kind, others, now, haveToken, false)}, code: exitNoPackage}
+		return outcome{stderr: []string{notFound(s, kind, others, now, haveToken, false)}, code: exitNoPackage}
 	}
-	if a.asJSON {
-		return outcome{stdout: release.JSON(a.spec.Registry, a.spec.Name, []release.Release{r}, 0, now)}
+	if asJSON {
+		return outcome{stdout: release.JSON(s.Registry, s.Name, []release.Release{r}, 0, now)}
 	}
 	return outcome{stdout: release.Line(r, now)}
 }
 
-// listOutcome answers a list. found is false when the package itself does
-// not exist. The count of versions cut is a field in the JSON document, so
-// only the table needs it said in words.
-func listOutcome(a cliArgs, rs []release.Release, found bool, now time.Time, haveToken bool) outcome {
-	if !found {
-		return outcome{stderr: []string{notFound(a.spec, lookupNoPackage, nil, now, haveToken, false)}, code: exitNoPackage}
+// answer is what the registry said about one package: its versions, whether
+// it exists at all, or why there is no answer.
+type answer struct {
+	spec     spec.Spec
+	releases []release.Release
+	found    bool
+	err      error
+}
+
+// failure words why r has nothing to list, with the exit code for it, or is
+// "" when it has an answer.
+func failure(r answer, now time.Time, haveToken bool) (string, int) {
+	switch {
+	case r.err != nil:
+		return fmt.Sprintf("%s: %v", r.spec, r.err), exitRegistry
+	case !r.found:
+		return notFound(r.spec, lookupNoPackage, nil, now, haveToken, false), exitNoPackage
 	}
-	kept := release.Filter(rs, now, a.window)
-	outputNotes := notes(a.spec.Registry, rs, now, a.window)
+	return "", exitOK
+}
+
+// listing is what is shown of an answer, with the lines that say why it is
+// empty.
+func listing(a cliArgs, r answer, now time.Time) (release.Listing, []string) {
+	kept := release.Filter(r.releases, now, a.window)
+	reasons := notes(r.spec.Registry, r.releases, now, a.window)
 	if a.unmarked {
 		if note := release.UnmarkedNote(kept, now); note != "" {
-			outputNotes = append(outputNotes, note)
+			reasons = append(reasons, note)
 		}
 		kept = release.Unmarked(kept)
 	}
 	release.Sort(kept)
 	kept, more := release.Limit(kept, a.limit)
+	return release.Listing{Registry: r.spec.Registry, Name: r.spec.Name, Releases: kept, More: more}, reasons
+}
+
+// listOutcome answers a list of one package. The count of versions cut is a
+// field in the JSON document, so only the table needs it said in words.
+func listOutcome(a cliArgs, r answer, now time.Time, haveToken bool) outcome {
+	if line, code := failure(r, now, haveToken); code != exitOK {
+		return outcome{stderr: []string{line}, code: code}
+	}
+	l, reasons := listing(a, r, now)
 	if a.asJSON {
-		return outcome{
-			stdout: release.JSON(a.spec.Registry, a.spec.Name, kept, more, now),
-			stderr: outputNotes,
+		return outcome{stdout: release.JSON(l.Registry, l.Name, l.Releases, l.More, now), stderr: reasons}
+	}
+	if l.More > 0 {
+		reasons = append(reasons, release.More(l.More))
+	}
+	return outcome{stdout: release.Table(l.Releases, now), stderr: reasons}
+}
+
+// listsOutcome answers a list of several packages. One that failed leaves
+// stdout empty, as any other failure does, so every one that failed is named
+// at once. A package that does not exist decides the exit code: the call
+// cannot succeed until its name is changed, whatever a retry does for the
+// rest.
+func listsOutcome(a cliArgs, rs []answer, now time.Time, haveToken bool) outcome {
+	var failed outcome
+	var o outcome
+	var ls []release.Listing
+	cut := 0
+	for _, r := range rs {
+		if line, code := failure(r, now, haveToken); code != exitOK {
+			failed.stderr = append(failed.stderr, line)
+			failed.code = max(failed.code, code)
+			continue
 		}
+		l, reasons := listing(a, r, now)
+		for _, reason := range reasons {
+			o.stderr = append(o.stderr, fmt.Sprintf("%s: %s", r.spec, reason))
+		}
+		if l.More > 0 {
+			cut++
+		}
+		ls = append(ls, l)
 	}
-	if more > 0 {
-		outputNotes = append(outputNotes, release.More(more))
+	if failed.code != exitOK {
+		return failed
 	}
-	return outcome{
-		stdout: release.Table(kept, now),
-		stderr: outputNotes,
+	if a.asJSON {
+		o.stdout = release.JSONs(ls, now)
+		return o
 	}
+	if cut > 0 {
+		o.stderr = append(o.stderr, release.MoreOfSeveral(cut))
+	}
+	o.stdout = release.Tables(ls, now)
+	return o
 }
 
 // emit writes o, stderr first so a reason reads before the rows it
@@ -484,22 +558,36 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	// Read once: Token() may shell out to gh, and the wording of a GitHub
 	// 404 depends on whether one was in hand.
 	var token string
-	if a.spec.Registry == "github-releases" {
+	if slices.ContainsFunc(a.specs, func(s spec.Spec) bool { return s.Registry == "github-releases" }) {
 		token = github.Token()
 	}
-	if a.spec.Version != "" {
-		r, kind, others, archived, err := one(a.spec, token)
+	if s := a.specs[0]; s.Version != "" {
+		r, kind, others, archived, err := one(s, token)
 		if err != nil {
-			fmt.Fprintf(stderr, "pkgwhen: %s: %v\n", a.spec, err)
+			fmt.Fprintf(stderr, "pkgwhen: %s: %v\n", s, err)
 			return exitRegistry
 		}
-		return emit(oneOutcome(a, r, kind, others, now, token != "", archived), stdout, stderr)
+		return emit(oneOutcome(s, a.asJSON, r, kind, others, now, token != "", archived), stdout, stderr)
 	}
 
-	rs, found, err := list(a.spec, token)
-	if err != nil {
-		fmt.Fprintf(stderr, "pkgwhen: %s: %v\n", a.spec, err)
-		return exitRegistry
+	answers := listAll(a.specs, token)
+	if len(answers) == 1 {
+		return emit(listOutcome(a, answers[0], now, token != ""), stdout, stderr)
 	}
-	return emit(listOutcome(a, rs, found, now, token != ""), stdout, stderr)
+	return emit(listsOutcome(a, answers, now, token != ""), stdout, stderr)
+}
+
+// listAll asks the registries about every package at the same time, and
+// answers in the order given.
+func listAll(specs []spec.Spec, token string) []answer {
+	answers := make([]answer, len(specs))
+	var wg sync.WaitGroup
+	for i, s := range specs {
+		wg.Go(func() {
+			rs, found, err := list(s, token)
+			answers[i] = answer{spec: s, releases: rs, found: found, err: err}
+		})
+	}
+	wg.Wait()
+	return answers
 }
