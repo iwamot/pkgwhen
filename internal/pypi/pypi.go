@@ -11,6 +11,7 @@ package pypi
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -60,9 +61,11 @@ func normalizeName(name string) string {
 	return nameSeparators.ReplaceAllString(strings.ToLower(name), "-")
 }
 
-// IndexURL is the project's page on the Simple Index.
+// IndexURL is the project's page on the Simple Index. The name is escaped as
+// one path segment: a "#" or a "?" would otherwise end the path and ask for a
+// shorter name that may exist.
 func IndexURL(name string) string {
-	return "https://pypi.org/simple/" + normalizeName(name) + "/"
+	return "https://pypi.org/simple/" + url.PathEscape(normalizeName(name)) + "/"
 }
 
 // sdistExtensions are the source distribution formats uv reads. The

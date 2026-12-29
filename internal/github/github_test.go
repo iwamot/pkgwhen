@@ -17,13 +17,17 @@ var tags = []string{
 	"v2.2.12", "2.2.12", "v2.2.12#x", "v2.2.12%20", "release/1.0", "v1?per_page=1", "a b", "v", "vv1", "日本語", "@scope/pkg@1.0.0", "..",
 }
 
-var repos = []string{"aubepkg/aube", "a/b.c-d_e"}
+// repos are names GitHub can have, and ones it cannot: those are asked for
+// whole too, so that they are not taken for another endpoint.
+var repos = []string{
+	"aubepkg/aube", "a/b.c-d_e", "cli/cli#x", "cli/cli?x=1", "cli/cli%20", "cli/cli%zz", "cli/a b", "c#li/cli", "c?li/cli", "cli/日本語",
+}
 
 // The list is under the repository and asks for the largest page.
 func TestListURLAsksForTheLargestPage(t *testing.T) {
 	for _, repo := range repos {
 		got, err := url.Parse(ListURL(repo))
-		if err != nil || got.Scheme != "https" || got.Host != "api.github.com" || got.Path != "/repos/"+repo+"/releases" || got.RawQuery != "per_page=100" {
+		if err != nil || got.Scheme != "https" || got.Host != "api.github.com" || got.Path != "/repos/"+repo+"/releases" || got.RawQuery != "per_page=100" || got.Fragment != "" {
 			t.Errorf("ListURL(%q) = %q", repo, got)
 		}
 	}
@@ -38,9 +42,10 @@ func TestTagURLHoldsTheTagAsOneSegment(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TagURL(%q, %q): %v", repo, tag, err)
 			}
-			segment, ok := strings.CutPrefix(got.EscapedPath(), "/repos/"+repo+"/releases/tags/")
+			escapedRepo, segment, ok := strings.Cut(strings.TrimPrefix(got.EscapedPath(), "/repos/"), "/releases/tags/")
+			backRepo, repoErr := url.PathUnescape(escapedRepo)
 			back, err := url.PathUnescape(segment)
-			if got.Scheme != "https" || got.Host != "api.github.com" || !ok || err != nil || back != tag || strings.Contains(segment, "/") || got.RawQuery != "" || got.Fragment != "" {
+			if got.Scheme != "https" || got.Host != "api.github.com" || !ok || repoErr != nil || backRepo != repo || err != nil || back != tag || strings.Contains(segment, "/") || got.RawQuery != "" || got.Fragment != "" {
 				t.Errorf("TagURL(%q, %q) = %q", repo, tag, got)
 			}
 		}

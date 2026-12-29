@@ -28,9 +28,17 @@ type doc struct {
 // PerPage is the largest page the releases endpoint serves.
 const PerPage = 100
 
+// repoURL is the endpoint of the repository, given as OWNER/REPO. Both parts
+// are escaped and the "/" between them is kept: a "#" or a "?" would
+// otherwise end the path and ask for the repository itself, not its releases.
+func repoURL(repo string) string {
+	u := url.URL{Scheme: "https", Host: "api.github.com", Path: "/repos/" + repo}
+	return u.String()
+}
+
 // ListURL is the first page of the releases endpoint.
 func ListURL(repo string) string {
-	return fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=%d", repo, PerPage)
+	return fmt.Sprintf("%s/releases?per_page=%d", repoURL(repo), PerPage)
 }
 
 // TagURL is the endpoint for the release attached to one tag. The tag is
@@ -38,7 +46,7 @@ func ListURL(repo string) string {
 // for a shorter tag that may exist, and a "%" would be decoded into another
 // name. GitHub resolves a "/" in the tag escaped or not.
 func TagURL(repo, tag string) string {
-	return fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repo, url.PathEscape(tag))
+	return fmt.Sprintf("%s/releases/tags/%s", repoURL(repo), url.PathEscape(tag))
 }
 
 // AlternateTag is the other spelling of a version: with a leading "v" when
