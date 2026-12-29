@@ -243,6 +243,17 @@ var errorBodies = map[string]bool{
 	`{"message": "You have exceeded a secondary rate limit and have been temporarily blocked from content creation."}`: true,
 }
 
+// Only a body that names the secondary limit says it, in whatever case.
+func TestSaysSecondaryLimitGoesByTheMessage(t *testing.T) {
+	for body, want := range errorBodies {
+		for _, b := range []string{body, strings.ToUpper(body)} {
+			if got := saysSecondaryLimit([]byte(b)); got != want {
+				t.Errorf("saysSecondaryLimit(%q) = %v, want %v", b, got, want)
+			}
+		}
+	}
+}
+
 // A limit is a 429, or a 403 whose headers or message say so. It says the
 // wait, and that a token raises the limit when there is none. Another 403 and
 // a 401 point at the token when one was sent, and every other answer reads as
