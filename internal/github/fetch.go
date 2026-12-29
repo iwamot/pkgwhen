@@ -18,7 +18,10 @@ func Token() string {
 	if token := cmp.Or(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN")); token != "" {
 		return token
 	}
-	out, err := exec.Command("gh", "auth", "token").Output()
+	// Without the host, gh answers for its default one, which is a GitHub
+	// Enterprise server where GH_HOST names it or it is the only one logged
+	// in to, and its token would be sent to github.com.
+	out, err := exec.Command("gh", "auth", "token", "--hostname", "github.com").Output()
 	if err != nil {
 		return ""
 	}
