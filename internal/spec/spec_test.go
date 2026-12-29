@@ -14,7 +14,10 @@ var namePieces = []string{"a", "/", "@", ":", "b-1.0"}
 // names are every string of up to four pieces, and names as registries have
 // them.
 func names() []string {
-	out := []string{"", "openai-agents", "@types/node", "aubepkg/aube", "aubepkg/aube/extra", "a.b-c_d"}
+	out := []string{
+		"", "openai-agents", "@types/node", "aubepkg/aube", "aubepkg/aube/extra", "a.b-c_d",
+		".", "..", ".a", "_a", "-", "JSONStream", "a~!*'()", "@a_b.c/d", "@a/.b", "@a/_b", "@a/b/", "a%2Fb", "a b", " a", "a?b", "a#b", "é",
+	}
 	frontier := []string{""}
 	for range 4 {
 		var next []string
@@ -31,14 +34,37 @@ func names() []string {
 
 var versions = []string{"", "0.21.0", "v2.2.12", "1.0.0-beta.1", "latest", ":", "a/b"}
 
-// takes reports whether registry can have a package called name: any for PyPI
-// and npm, and one owner and one repository for GitHub.
+// takes reports whether registry can have a package called name: any for
+// PyPI, one owner and one repository for GitHub, and for npm a name, or a
+// scope and a name, that a URL holds without escaping and where the name
+// starts with neither "." nor "_".
 func takes(registry, name string) bool {
-	if registry != "github-releases" {
+	parts := strings.Split(name, "/")
+	switch registry {
+	case "github-releases":
+		return len(parts) == 2 && !slices.Contains(parts, "")
+	case "npm":
+		if scope, scoped := strings.CutPrefix(parts[0], "@"); scoped {
+			parts[0] = scope
+			if len(parts) != 2 {
+				return false
+			}
+		} else if len(parts) != 1 {
+			return false
+		}
+		last := parts[len(parts)-1]
+		return !slices.Contains(parts, "") &&
+			!strings.ContainsAny(strings.Join(parts, ""), "@: %?#é") &&
+			!strings.HasPrefix(last, ".") && !strings.HasPrefix(last, "_")
+	default:
 		return name != ""
 	}
-	parts := strings.Split(name, "/")
-	return len(parts) == 2 && !slices.Contains(parts, "")
+}
+
+// refusal is what an argument whose name registry cannot have is told.
+var refusal = map[string]string{
+	"npm":             "not an npm package name; want NAME or @SCOPE/NAME",
+	"github-releases": "github-releases wants OWNER/REPO",
 }
 
 // eachSpec calls check with every registry, name it can have, and version,
@@ -83,7 +109,7 @@ func TestParseReadsThePartsOfAnArgument(t *testing.T) {
 
 // An argument that is refused says which of its parts is wrong, the first one
 // first: no registry, one there is not, nothing where the version should be,
-// no name, or a name GitHub cannot have.
+// no name, or a name the registry cannot have.
 func TestParseNamesThePartThatIsWrong(t *testing.T) {
 	const known = "pypi, npm, github-releases"
 	for _, registry := range []string{"", "pypi", "npm", "github-releases", "cargo", "PyPI", "npm ", " pypi"} {
@@ -110,7 +136,7 @@ func TestParseNamesThePartThatIsWrong(t *testing.T) {
 				case given == "":
 					want = fmt.Sprintf("%q: no package name after the %s: prefix", arg, registry)
 				case !takes(registry, given):
-					want = fmt.Sprintf("%q: github-releases wants OWNER/REPO", arg)
+					want = fmt.Sprintf("%q: %s", arg, refusal[registry])
 				}
 				got, err := Parse(arg)
 				if want == "" {
