@@ -278,17 +278,23 @@ func missing(packageExists bool) lookup {
 }
 
 // fromList answers for the version named in s from the list of its package.
-// On PyPI versions are equal as PEP 440 has it, so that 2.32 finds 2.32.0;
-// elsewhere only a version spelled the same is found. One that GitHub's own
-// lookup did not find is looked for here as well: a version just published
-// can already be listed while that lookup still answers 404, and calling it
-// missing would name that same version as the newest one that exists.
+// On PyPI versions are equal as PEP 440 has it, so that 2.32 finds 2.32.0. On
+// GitHub a tag with or without the leading "v" is found too, as by its own
+// lookup, but after one spelled the same. On npm only a version spelled the
+// same is found. One that GitHub's own lookup did not find is looked for here
+// as well: a version just published can already be listed while that lookup
+// still answers 404, and calling it missing would name that same version as
+// the newest one that exists.
 func fromList(s spec.Spec, rs []release.Release, packageExists bool) (release.Release, lookup, []release.Release) {
 	find := release.Find
 	if s.Registry == "pypi" {
 		find = pypi.Find
 	}
-	if r, ok := find(rs, s.Version); ok {
+	r, ok := find(rs, s.Version)
+	if !ok && s.Registry == "github-releases" {
+		r, ok = find(rs, github.AlternateTag(s.Version))
+	}
+	if ok {
 		return r, lookupFound, nil
 	}
 	return release.Release{}, missing(packageExists), rs

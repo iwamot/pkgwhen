@@ -380,28 +380,30 @@ func TestMissingIsTheVersionWhenThePackageExists(t *testing.T) {
 	}
 }
 
-// A version is found when the list has it: on PyPI under any spelling of it,
-// elsewhere only under the same one. Otherwise it is the version that is
+// A version is found when the list has it: on PyPI under any spelling of it, on
+// GitHub with or without the leading "v", the same spelling first, and on npm
+// only under the same one. Otherwise it is the version that is
 // missing from a package that exists, with the list to name the latest from,
 // or the package itself.
 func TestFromListTellsAMissingVersionFromAMissingPackage(t *testing.T) {
 	// asked are versions to look for, with the one each finds by its exact
-	// spelling and the one it finds on PyPI.
-	asked := []struct{ version, exact, onPyPI string }{
-		{"3.0.0", "3.0.0", "3.0.0"},
-		{"v3.0.0", "", "3.0.0"},
-		{"1.0", "", "1.0.0"},
-		{"1.0.0", "1.0.0", "1.0.0"},
-		{"2.0.0rc1", "", "2.0.0-rc1"},
-		{"2.32", "", "2.32.0"},
-		{"2.32.0", "2.32.0", "2.32.0"},
-		{"9.9.9", "", ""},
-		{"latest", "", ""},
+	// spelling, the one it finds on PyPI and the one it finds on GitHub.
+	asked := []struct{ version, exact, onPyPI, onGitHub string }{
+		{"3.0.0", "3.0.0", "3.0.0", "3.0.0"},
+		{"v3.0.0", "", "3.0.0", "3.0.0"},
+		{"1.0", "", "1.0.0", ""},
+		{"1.0.0", "1.0.0", "1.0.0", "1.0.0"},
+		{"2.0.0rc1", "", "2.0.0-rc1", ""},
+		{"2.32", "", "2.32.0", ""},
+		{"2.32.0", "2.32.0", "2.32.0", "2.32.0"},
+		{"v2.32.0", "", "2.32.0", "2.32.0"},
+		{"9.9.9", "", "", ""},
+		{"latest", "", "", ""},
 	}
 	for _, some := range lists() {
 		for _, rs := range [][]release.Release{some, append(slices.Clone(some), ago("2.32.0", 20*day))} {
 			for _, q := range asked {
-				for registry, finds := range map[string]string{"pypi": q.onPyPI, "npm": q.exact, "github-releases": q.exact} {
+				for registry, finds := range map[string]string{"pypi": q.onPyPI, "npm": q.exact, "github-releases": q.onGitHub} {
 					for exists, absent := range map[bool]lookup{true: lookupNoVersion, false: lookupNoPackage} {
 						s := spec.Spec{Registry: registry, Name: "foo", Version: q.version}
 						saved := slices.Clone(rs)
@@ -419,6 +421,33 @@ func TestFromListTellsAMissingVersionFromAMissingPackage(t *testing.T) {
 						}
 					}
 				}
+			}
+		}
+	}
+}
+
+// Tags usually have a leading "v" that the version asked for has not. Where a
+// list has both spellings, each finds its own.
+func TestFromListFindsATagOnGitHubWithOrWithoutTheV(t *testing.T) {
+	plain, tagged := ago("4.1.0", day), ago("v4.1.0", 2*day)
+	for _, some := range lists() {
+		for _, c := range []struct {
+			has         []release.Release
+			asked, want string
+		}{
+			{[]release.Release{tagged}, "4.1.0", "v4.1.0"},
+			{[]release.Release{tagged}, "v4.1.0", "v4.1.0"},
+			{[]release.Release{plain}, "v4.1.0", "4.1.0"},
+			{[]release.Release{plain, tagged}, "4.1.0", "4.1.0"},
+			{[]release.Release{plain, tagged}, "v4.1.0", "v4.1.0"},
+			{[]release.Release{tagged, plain}, "4.1.0", "4.1.0"},
+			{[]release.Release{tagged, plain}, "v4.1.0", "v4.1.0"},
+		} {
+			rs := append(slices.Clone(some), c.has...)
+			s := spec.Spec{Registry: "github-releases", Name: "o/r", Version: c.asked}
+			r, kind, others := fromList(s, rs, true)
+			if r.Version != c.want || kind != lookupFound || others != nil {
+				t.Fatalf("fromList(%s, %v) = %v, %v, %v; want %s found", s, rs, r, kind, others, c.want)
 			}
 		}
 	}
