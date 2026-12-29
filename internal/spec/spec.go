@@ -3,12 +3,18 @@ package spec
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
 
 // Registries lists the accepted registry names, in help order.
 var Registries = []string{"pypi", "npm", "github-releases"}
+
+// npmName is what the npm registry takes as a package name, as
+// validate-npm-package-name has it for packages old and new. The registry
+// answers some other names with another package or with an empty document.
+var npmName = regexp.MustCompile(`^(@[A-Za-z0-9!~*'()._-]+/)?[A-Za-z0-9!~*'()-][A-Za-z0-9!~*'()._-]*$`)
 
 // Spec is one parsed argument. Version is empty when no @VERSION was given.
 type Spec struct {
@@ -27,7 +33,8 @@ func (s Spec) String() string {
 
 // Parse splits REGISTRY:NAME[@VERSION]. The version is cut at the last "@"
 // that is not the first character of NAME, so npm scoped packages such as
-// @types/node@22.0.0 keep their leading "@". GitHub names must be OWNER/REPO.
+// @types/node@22.0.0 keep their leading "@". npm names must be NAME or
+// @SCOPE/NAME, and GitHub names OWNER/REPO.
 func Parse(arg string) (Spec, error) {
 	registry, rest, ok := strings.Cut(arg, ":")
 	if !ok || registry == "" {
@@ -45,6 +52,9 @@ func Parse(arg string) (Spec, error) {
 	}
 	if s.Name == "" {
 		return Spec{}, fmt.Errorf("%q: no package name after the %s: prefix", arg, registry)
+	}
+	if registry == "npm" && !npmName.MatchString(s.Name) {
+		return Spec{}, fmt.Errorf("%q: not an npm package name; want NAME or @SCOPE/NAME", arg)
 	}
 	if registry == "github-releases" {
 		owner, repo, ok := strings.Cut(s.Name, "/")
