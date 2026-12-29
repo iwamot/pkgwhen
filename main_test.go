@@ -268,6 +268,46 @@ func TestResolveVersionPrefersTheInjectedVersionThenTheRecordedOne(t *testing.T)
 	}
 }
 
+// Of the options that ask about pkgwhen itself, the first in this order is
+// answered whichever of the later ones and whatever else is given with it.
+// Without any of them there is nothing to print.
+func TestInfoTextAnswersTheFirstOptionAlone(t *testing.T) {
+	for _, version := range []string{devVersion, "1.2.3", ""} {
+		options := []struct {
+			ask  func(*cliArgs)
+			text string
+		}{
+			{func(a *cliArgs) { a.showHelp = true }, helpText},
+			{func(a *cliArgs) { a.showVersion = true }, version + "\n"},
+			{func(a *cliArgs) { a.showInstructions = true }, instructionsText},
+		}
+		for _, rest := range []cliArgs{
+			{},
+			{limit: 20, spec: spec.Spec{Registry: "npm", Name: "foo"}},
+			{asJSON: true, unmarked: true, spec: spec.Spec{Registry: "pypi", Name: "foo", Version: "1.0"}},
+		} {
+			if got := infoText(rest, version); got != "" {
+				t.Errorf("infoText(%+v, %q) = %q, want nothing", rest, version, got)
+			}
+			for i, first := range options {
+				later := options[i+1:]
+				for mask := range 1 << len(later) {
+					a := rest
+					first.ask(&a)
+					for j, option := range later {
+						if mask>>j&1 == 1 {
+							option.ask(&a)
+						}
+					}
+					if got := infoText(a, version); got != first.text {
+						t.Errorf("infoText(%+v, %q) = %q, want %q", a, version, got, first.text)
+					}
+				}
+			}
+		}
+	}
+}
+
 var now = time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 
 func ago(version string, d time.Duration) release.Release {
@@ -340,27 +380,43 @@ func TestMissingIsTheVersionWhenThePackageExists(t *testing.T) {
 	}
 }
 
-// A version its own lookup missed is found when the list has it, spelled the
-// same. Otherwise it is the version that is missing from a package that
-// exists, with the list to name the latest from, or the package itself.
+// A version is found when the list has it: on PyPI under any spelling of it,
+// elsewhere only under the same one. Otherwise it is the version that is
+// missing from a package that exists, with the list to name the latest from,
+// or the package itself.
 func TestFromListTellsAMissingVersionFromAMissingPackage(t *testing.T) {
-	for _, rs := range lists() {
-		for _, v := range []string{"3.0.0", "v3.0.0", "1.0", "1.0.0", "9.9.9"} {
-			for _, exists := range []bool{true, false} {
-				r, kind, others := fromList(rs, exists, v)
-				at := slices.IndexFunc(rs, func(r release.Release) bool { return r.Version == v })
-				switch {
-				case at >= 0:
-					if r != rs[at] || kind != lookupFound || others != nil {
-						t.Errorf("fromList(%v, %v, %q) = %v, %v, %v; want it found", rs, exists, v, r, kind, others)
-					}
-				default:
-					want := lookupNoPackage
-					if exists {
-						want = lookupNoVersion
-					}
-					if r != (release.Release{}) || kind != want || !slices.Equal(others, rs) {
-						t.Errorf("fromList(%v, %v, %q) = %v, %v, %v; want %v and the list", rs, exists, v, r, kind, others, want)
+	// asked are versions to look for, with the one each finds by its exact
+	// spelling and the one it finds on PyPI.
+	asked := []struct{ version, exact, onPyPI string }{
+		{"3.0.0", "3.0.0", "3.0.0"},
+		{"v3.0.0", "", "3.0.0"},
+		{"1.0", "", "1.0.0"},
+		{"1.0.0", "1.0.0", "1.0.0"},
+		{"2.0.0rc1", "", "2.0.0-rc1"},
+		{"2.32", "", "2.32.0"},
+		{"2.32.0", "2.32.0", "2.32.0"},
+		{"9.9.9", "", ""},
+		{"latest", "", ""},
+	}
+	for _, some := range lists() {
+		for _, rs := range [][]release.Release{some, append(slices.Clone(some), ago("2.32.0", 20*day))} {
+			for _, q := range asked {
+				for registry, finds := range map[string]string{"pypi": q.onPyPI, "npm": q.exact, "github-releases": q.exact} {
+					for exists, absent := range map[bool]lookup{true: lookupNoVersion, false: lookupNoPackage} {
+						s := spec.Spec{Registry: registry, Name: "foo", Version: q.version}
+						saved := slices.Clone(rs)
+						r, kind, others := fromList(s, rs, exists)
+						if !slices.Equal(rs, saved) {
+							t.Fatalf("fromList(%s) changed %v to %v", s, saved, rs)
+						}
+						at := slices.IndexFunc(rs, func(r release.Release) bool { return r.Version == finds })
+						if at >= 0 {
+							if r != rs[at] || kind != lookupFound || others != nil {
+								t.Fatalf("fromList(%s, %v, %v) = %v, %v, %v; want %s found", s, rs, exists, r, kind, others, finds)
+							}
+						} else if r != (release.Release{}) || kind != absent || !slices.Equal(others, rs) {
+							t.Fatalf("fromList(%s, %v, %v) = %v, %v, %v; want %v and the list", s, rs, exists, r, kind, others, absent)
+						}
 					}
 				}
 			}

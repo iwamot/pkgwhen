@@ -46,15 +46,8 @@ func list(repo, token string, allPages bool) (rs []release.Release, found bool, 
 		if err != nil {
 			return nil, false, err
 		}
-		switch resp.Status {
-		case 200:
-		case 404:
-			return nil, false, nil
-		default:
-			return nil, false, StatusError(resp, token != "", time.Now().UTC())
-		}
-		page, err := DecodeList(resp.Body)
-		if err != nil {
+		page, found, err := readPage(resp, token != "", time.Now().UTC())
+		if err != nil || !found {
 			return nil, false, err
 		}
 		rs = append(rs, page...)
@@ -76,14 +69,9 @@ func One(repo, tag, token string) (r release.Release, found bool, err error) {
 		if err != nil {
 			return release.Release{}, false, err
 		}
-		switch resp.Status {
-		case 200:
-			r, err = DecodeOne(resp.Body)
-			return r, true, err
-		case 404:
-			continue
-		default:
-			return release.Release{}, false, StatusError(resp, token != "", time.Now().UTC())
+		r, found, err := readOne(resp, token != "", time.Now().UTC())
+		if err != nil || found {
+			return r, found, err
 		}
 	}
 	return release.Release{}, false, nil

@@ -242,6 +242,21 @@ func resolveVersion(injected string, info *debug.BuildInfo) string {
 	return injected
 }
 
+// infoText is what the options that ask about pkgwhen itself print, or ""
+// when none was given. One is answered per call: the help before the
+// version, and the version before the instructions.
+func infoText(a cliArgs, version string) string {
+	switch {
+	case a.showHelp:
+		return helpText
+	case a.showVersion:
+		return version + "\n"
+	case a.showInstructions:
+		return instructionsText
+	}
+	return ""
+}
+
 // lookup says which half of REGISTRY:NAME@VERSION the registry does not have.
 // The two need different next steps: a name to check, or a version to wait
 // for.
@@ -262,12 +277,18 @@ func missing(packageExists bool) lookup {
 	return lookupNoPackage
 }
 
-// fromList answers for a version its own lookup did not find, from the list
-// read next. A version just published can already be listed while its own
-// lookup still answers 404, and calling it missing would name that same
-// version as the newest one that exists.
-func fromList(rs []release.Release, packageExists bool, v string) (release.Release, lookup, []release.Release) {
-	if r, ok := release.Find(rs, v); ok {
+// fromList answers for the version named in s from the list of its package.
+// On PyPI versions are equal as PEP 440 has it, so that 2.32 finds 2.32.0;
+// elsewhere only a version spelled the same is found. One that GitHub's own
+// lookup did not find is looked for here as well: a version just published
+// can already be listed while that lookup still answers 404, and calling it
+// missing would name that same version as the newest one that exists.
+func fromList(s spec.Spec, rs []release.Release, packageExists bool) (release.Release, lookup, []release.Release) {
+	find := release.Find
+	if s.Registry == "pypi" {
+		find = pypi.Find
+	}
+	if r, ok := find(rs, s.Version); ok {
 		return r, lookupFound, nil
 	}
 	return release.Release{}, missing(packageExists), rs
@@ -295,38 +316,20 @@ func list(s spec.Spec, token string) ([]release.Release, bool, error) {
 // the list. GitHub answers a missing version and a missing repository with
 // the same 404, so it reads the list on that path only. The list is
 // returned as others, because the message names the latest version that
-// does exist and nothing else prints it. archived is true only for a
-// missing version of a PyPI project that is archived, which can never get
-// that version until it is unarchived.
+// does exist and nothing else prints it. archived is true for a PyPI project
+// that is archived, which can never get a missing version until it is
+// unarchived.
 func one(s spec.Spec, token string) (r release.Release, kind lookup, others []release.Release, archived bool, err error) {
+	var rs []release.Release
+	var exists bool
 	switch s.Registry {
 	case "pypi":
-		rs, archived, found, err := pypi.List(s.Name)
-		if err != nil {
-			return release.Release{}, lookupFound, nil, false, err
-		}
-		if !found {
-			return release.Release{}, lookupNoPackage, nil, false, nil
-		}
-		// PEP 440 equality, so that 2.32 finds 2.32.0.
-		if r, ok := pypi.Find(rs, s.Version); ok {
-			return r, lookupFound, nil, false, nil
-		}
-		return release.Release{}, lookupNoVersion, rs, archived, nil
+		rs, archived, exists, err = pypi.List(s.Name)
 	case "npm":
-		rs, found, err := npm.List(s.Name)
-		if err != nil {
-			return release.Release{}, lookupFound, nil, false, err
-		}
-		if !found {
-			return release.Release{}, lookupNoPackage, nil, false, nil
-		}
-		if r, ok := release.Find(rs, s.Version); ok {
-			return r, lookupFound, nil, false, nil
-		}
-		return release.Release{}, lookupNoVersion, rs, false, nil
+		rs, exists, err = npm.List(s.Name)
 	default:
-		r, found, err := github.One(s.Name, s.Version, token)
+		var found bool
+		r, found, err = github.One(s.Name, s.Version, token)
 		if err != nil || found {
 			return r, lookupFound, nil, false, err
 		}
@@ -336,13 +339,13 @@ func one(s spec.Spec, token string) (r release.Release, kind lookup, others []re
 		// and reading every page each time would spend the 60 requests an
 		// hour allowed without a token within minutes; a release published
 		// late from an old draft can sit on a later page and go unnamed.
-		rs, exists, err := github.FirstPage(s.Name, token)
-		if err != nil {
-			return release.Release{}, lookupFound, nil, false, err
-		}
-		r, kind, others = fromList(rs, exists, s.Version)
-		return r, kind, others, false, nil
+		rs, exists, err = github.FirstPage(s.Name, token)
 	}
+	if err != nil {
+		return release.Release{}, lookupFound, nil, false, err
+	}
+	r, kind, others = fromList(s, rs, exists)
+	return r, kind, others, archived, nil
 }
 
 // notFound words the exit-1 and exit-4 lines. A missing version names the
@@ -465,17 +468,9 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "pkgwhen:", err)
 		return exitUsage
 	}
-	if a.showHelp {
-		fmt.Fprint(stdout, helpText)
-		return exitOK
-	}
-	if a.showVersion {
-		info, _ := debug.ReadBuildInfo()
-		fmt.Fprintln(stdout, resolveVersion(version, info))
-		return exitOK
-	}
-	if a.showInstructions {
-		fmt.Fprint(stdout, instructionsText)
+	info, _ := debug.ReadBuildInfo()
+	if text := infoText(a, resolveVersion(version, info)); text != "" {
+		fmt.Fprint(stdout, text)
 		return exitOK
 	}
 

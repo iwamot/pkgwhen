@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/iwamot/pkgwhen/internal/fetch"
 	"github.com/iwamot/pkgwhen/internal/release"
 )
 
@@ -146,6 +148,44 @@ func TestDecodeRefusesWhatItCannotRead(t *testing.T) {
 	for _, data := range []string{"[]", "", "not json", `"x"`, `{"versions": []}`} {
 		if got, err := Decode([]byte(data)); err == nil {
 			t.Errorf("Decode(%s) = %v, want an error", data, got)
+		}
+	}
+}
+
+// The status alone says whether there is a package: a 200 has one, even with
+// no versions in it, a 404 has none, and any other is an error, whatever the
+// body holds. Only the body of a 200 is read, and a limit says the wait from
+// now.
+func TestReadPackumentGoesByTheStatus(t *testing.T) {
+	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	reset := strconv.FormatInt(now.Add(12*time.Minute).Unix(), 10)
+	for _, body := range []struct {
+		data string
+		want []release.Release
+		bad  bool
+	}{
+		{data: `{"versions": {"1.0.0": {}}, "time": {"1.0.0": "2026-08-29T11:02:14.000Z"}}`,
+			want: []release.Release{{Version: "1.0.0", Published: time.Date(2026, 8, 29, 11, 2, 14, 0, time.UTC)}}},
+		{data: `{"versions": {}, "time": {}}`},
+		{data: `{"error": "Not found"}`},
+		{data: "", bad: true},
+		{data: "<html>", bad: true},
+	} {
+		for status := 100; status < 600; status++ {
+			resp := fetch.Response{Status: status, Body: []byte(body.data), RateLimitRemaining: "0", RateLimitReset: reset}
+			rs, found, err := readPackument(resp, now)
+			if status == 200 && !body.bad {
+				if err != nil || !found || !slices.Equal(rs, body.want) {
+					t.Errorf("HTTP 200 with %q = %v, %v, %v; want %v", body.data, rs, found, err, body.want)
+				}
+				continue
+			}
+			if rs != nil || (err == nil) != (status == 404) || status != 200 && found {
+				t.Errorf("HTTP %d with %q = %v, %v, %v", status, body.data, rs, found, err)
+			}
+			if status == 429 && (err == nil || err.Error() != "rate limited for 12m") {
+				t.Errorf("HTTP 429 with %q: err = %v, want the wait", body.data, err)
+			}
 		}
 	}
 }

@@ -3,12 +3,14 @@ package pypi
 import (
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	pep440 "github.com/aquasecurity/go-pep440-version"
 
+	"github.com/iwamot/pkgwhen/internal/fetch"
 	"github.com/iwamot/pkgwhen/internal/release"
 )
 
@@ -418,6 +420,47 @@ func TestDecodeIndexRefusesWhatItCannotRead(t *testing.T) {
 	for _, data := range []string{"", "not json", "[]", `{"files": {}}`} {
 		if got, _, err := DecodeIndex("pkg", []byte(data)); err == nil {
 			t.Errorf("DecodeIndex(%s) = %v, want an error", data, got)
+		}
+	}
+}
+
+// The status alone says whether there is a project: a 200 has one, even with
+// no files in it, a 404 has none, and any other is an error, whatever the
+// body holds. Only the body of a 200 is read, for the releases and for
+// whether the project is archived, and a limit says the wait from now.
+func TestReadIndexGoesByTheStatus(t *testing.T) {
+	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	reset := strconv.FormatInt(now.Add(12*time.Minute).Unix(), 10)
+	f := publishedFiles[0]
+	one := []release.Release{{Version: f.normal, Published: f.at}}
+	for _, body := range []struct {
+		data     []byte
+		want     []release.Release
+		archived bool
+		bad      bool
+	}{
+		{data: indexOf(t, nil, publishedFiles[:1], ""), want: one},
+		{data: indexOf(t, nil, publishedFiles[:1], "archived"), want: one, archived: true},
+		{data: indexOf(t, nil, nil, "")},
+		{data: indexOf(t, nil, nil, "archived"), archived: true},
+		{data: nil, bad: true},
+		{data: []byte("<html>"), bad: true},
+	} {
+		for status := 100; status < 600; status++ {
+			resp := fetch.Response{Status: status, Body: body.data, RateLimitRemaining: "0", RateLimitReset: reset}
+			rs, archived, found, err := readIndex("pkg", resp, now)
+			if status == 200 && !body.bad {
+				if err != nil || !found || archived != body.archived || !slices.Equal(rs, body.want) {
+					t.Errorf("HTTP 200 with %q = %v, %v, %v, %v; want %v", body.data, rs, archived, found, err, body.want)
+				}
+				continue
+			}
+			if rs != nil || archived || (err == nil) != (status == 404) || status != 200 && found {
+				t.Errorf("HTTP %d with %q = %v, %v, %v, %v", status, body.data, rs, archived, found, err)
+			}
+			if status == 429 && (err == nil || err.Error() != "rate limited for 12m") {
+				t.Errorf("HTTP 429 with %q: err = %v, want the wait", body.data, err)
+			}
 		}
 	}
 }

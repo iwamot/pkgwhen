@@ -51,6 +51,35 @@ func AlternateTag(v string) string {
 	return "v" + v
 }
 
+// readPage turns the answer for one page of releases into releases. found is
+// false when the repository does not exist, or the token cannot see it.
+func readPage(resp fetch.Response, haveToken bool, now time.Time) (rs []release.Release, found bool, err error) {
+	switch resp.Status {
+	case 200:
+		rs, err = DecodeList(resp.Body)
+		return rs, true, err
+	case 404:
+		return nil, false, nil
+	default:
+		return nil, false, StatusError(resp, haveToken, now)
+	}
+}
+
+// readOne turns the answer for one tag into its release. found is false when
+// no release is attached to the tag, or the repository is not visible: GitHub
+// answers both with the same 404.
+func readOne(resp fetch.Response, haveToken bool, now time.Time) (r release.Release, found bool, err error) {
+	switch resp.Status {
+	case 200:
+		r, err = DecodeOne(resp.Body)
+		return r, true, err
+	case 404:
+		return release.Release{}, false, nil
+	default:
+		return release.Release{}, false, StatusError(resp, haveToken, now)
+	}
+}
+
 // DecodeList turns one page of releases into Release values, dropping drafts.
 func DecodeList(data []byte) ([]release.Release, error) {
 	var docs []doc

@@ -231,6 +231,92 @@ func TestStatusErrorTellsALimitFromATokenWithoutAccess(t *testing.T) {
 	}
 }
 
+// eachAnswer calls check with body under every status, with a token and
+// without, next to headers that say a limit lasts 12 minutes.
+func eachAnswer(body string, check func(resp fetch.Response, haveToken bool, now time.Time)) {
+	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	reset := strconv.FormatInt(now.Add(12*time.Minute).Unix(), 10)
+	for status := 100; status < 600; status++ {
+		for _, haveToken := range []bool{false, true} {
+			check(fetch.Response{Status: status, Body: []byte(body), RateLimitRemaining: "0", RateLimitReset: reset}, haveToken, now)
+		}
+	}
+}
+
+// limitLines are what a limit that lasts 12 minutes reads as, with a token
+// and without.
+var limitLines = map[bool]string{
+	true:  "rate limited for 12m",
+	false: "rate limited for 12m; set GITHUB_TOKEN or run `gh auth login`",
+}
+
+// The status alone says whether there is a repository: a 200 has one, even
+// with no releases or only drafts on the page, a 404 has none, and any other
+// is an error, whatever the body holds. Only the body of a 200 is read.
+func TestReadPageGoesByTheStatus(t *testing.T) {
+	first, draft := releaseDocs[0], releaseDocs[3]
+	for _, body := range []struct {
+		data string
+		want []release.Release
+		bad  bool
+	}{
+		{data: "[" + first.data + "]", want: []release.Release{first.want}},
+		{data: "[" + draft.data + "]"},
+		{data: "[]"},
+		{data: `{"message": "Not Found"}`, bad: true},
+		{data: "", bad: true},
+	} {
+		eachAnswer(body.data, func(resp fetch.Response, haveToken bool, now time.Time) {
+			rs, found, err := readPage(resp, haveToken, now)
+			if resp.Status == 200 && !body.bad {
+				if err != nil || !found || !slices.Equal(rs, body.want) {
+					t.Errorf("HTTP 200 with %q = %v, %v, %v; want %v", body.data, rs, found, err, body.want)
+				}
+				return
+			}
+			if rs != nil || (err == nil) != (resp.Status == 404) || resp.Status != 200 && found {
+				t.Errorf("HTTP %d with %q = %v, %v, %v", resp.Status, body.data, rs, found, err)
+			}
+			if resp.Status == 429 && (err == nil || err.Error() != limitLines[haveToken]) {
+				t.Errorf("HTTP 429, token %v: err = %v, want %q", haveToken, err, limitLines[haveToken])
+			}
+		})
+	}
+}
+
+// The status alone says whether a release is attached to the tag: a 200 is
+// the release, a 404 is none, and any other is an error, whatever the body
+// holds. Only the body of a 200 is read.
+func TestReadOneGoesByTheStatus(t *testing.T) {
+	for _, body := range []struct {
+		data string
+		want release.Release
+		bad  bool
+	}{
+		{data: releaseDocs[0].data, want: releaseDocs[0].want},
+		{data: releaseDocs[1].data, want: releaseDocs[1].want},
+		{data: releaseDocs[4].data, bad: true},
+		{data: "[]", bad: true},
+		{data: "", bad: true},
+	} {
+		eachAnswer(body.data, func(resp fetch.Response, haveToken bool, now time.Time) {
+			r, found, err := readOne(resp, haveToken, now)
+			if resp.Status == 200 && !body.bad {
+				if err != nil || !found || r != body.want {
+					t.Errorf("HTTP 200 with %q = %v, %v, %v; want %v", body.data, r, found, err, body.want)
+				}
+				return
+			}
+			if r != (release.Release{}) || (err == nil) != (resp.Status == 404) || resp.Status != 200 && found {
+				t.Errorf("HTTP %d with %q = %v, %v, %v", resp.Status, body.data, r, found, err)
+			}
+			if resp.Status == 429 && (err == nil || err.Error() != limitLines[haveToken]) {
+				t.Errorf("HTTP 429, token %v: err = %v, want %q", haveToken, err, limitLines[haveToken])
+			}
+		})
+	}
+}
+
 // Every request asks for the same version of the API, and carries the token
 // only when there is one.
 func TestHeadersCarryTheTokenWhenThereIsOne(t *testing.T) {
