@@ -44,7 +44,7 @@ Or download a prebuilt binary from the [Releases page](https://github.com/iwamot
 Then tell the agent to use it, in `CLAUDE.md`, `AGENTS.md`, or whichever file your agent reads:
 
 ```markdown
-To find which versions of a package exist and when each was published, use `pkgwhen` instead of curl and an ad-hoc script: `pkgwhen pypi:NAME`, `pkgwhen npm:NAME`, or `pkgwhen github-releases:OWNER/REPO`. Add `@VERSION` to print one version on its own; it cannot be combined with the options that narrow a list. To narrow a list, use `--min-age 1d` for versions old enough to pass a one-day release age, or `--since 30d` for versions published in the last 30 days. A mark means dependency updaters usually skip that version, so a newer marked version is not a reason to expect a PR; add `--unmarked` to leave marked versions out. Exit 1 means the version does not exist (yet), so rerun while it exits 1 unless stderr says the PyPI project is archived; when waiting for the first release of a new package whose name you have checked, rerun on exit 4 too; on any other exit code, stop and read stderr. On exit 0, stderr says why a table is empty or cut short.
+To find which versions of a package exist and when each was published, use `pkgwhen` instead of curl and an ad-hoc script: `pkgwhen pypi:NAME`, `pkgwhen npm:NAME`, or `pkgwhen github-releases:OWNER/REPO`. To look up several packages, give them all in one call instead of a loop; add `-n 1` for one row each. Add `@VERSION` to print one version on its own; it takes one package and cannot be combined with the options that narrow a list. To narrow a list, use `--min-age 1d` for versions old enough to pass a one-day release age, or `--since 30d` for versions published in the last 30 days. A mark means dependency updaters usually skip that version, so a newer marked version is not a reason to expect a PR; add `--unmarked` to leave marked versions out. Exit 1 means the version does not exist (yet), so rerun while it exits 1 unless stderr says the PyPI project is archived; when waiting for the first release of a new package whose name you have checked, rerun on exit 4 too; on any other exit code, stop and read stderr. On exit 0, stderr says why a table is empty or cut short.
 ```
 
 That paragraph is all the agent needs. `pkgwhen --instructions` prints the same paragraph, for setup scripts and machines where this page is not at hand.
@@ -65,6 +65,19 @@ VERSION  PUBLISHED   AGE
 Only the table goes to stdout. Anything the answer needs a sentence for — a cut list, a window that dropped everything — is a `pkgwhen:` line on stderr, so `awk` over stdout reads rows and nothing else.
 
 Use `--unmarked` when prereleases or other marked versions push the newest unmarked version beyond the first 20 rows. It removes `pre`, `yanked`, and `deprecated` versions before applying `-n`; it can be combined with either date option. This is a filter on pkgwhen's marks, not a prediction of what Renovate or another updater will choose. If every version in the requested date window is marked, the table is empty and stderr names the newest marked one.
+
+Several packages in one call, here the newest version of each that has passed a one-day release age:
+
+```
+$ pkgwhen --min-age 1d --unmarked -n 1 pypi:slack-bolt npm:typescript github-releases:astral-sh/uv
+pkgwhen: 3 packages have more versions; pass -n N or --all to see them
+PACKAGE                       VERSION  PUBLISHED   AGE
+pypi:slack-bolt               1.31.2   2026-12-16  13d
+npm:typescript                7.1.2    2026-12-17  11d
+github-releases:astral-sh/uv  0.14.0   2026-12-17  11d
+```
+
+The registries are asked at the same time. If any package fails, stderr names every one that did and stdout stays empty, so a list with a gap never reads as a full one.
 
 A window that leaves nothing says why on stderr, and names the nearest version it dropped, so an empty table is never silent:
 
@@ -135,28 +148,34 @@ $ pkgwhen --help
 pkgwhen — list a package's versions with the date each was published.
 
 Usage:
-  pkgwhen [options] REGISTRY:NAME[@VERSION]
+  pkgwhen [options] REGISTRY:NAME...
+  pkgwhen [--json] REGISTRY:NAME@VERSION
 
 Examples:
   pkgwhen pypi:openai-agents
+  pkgwhen pypi:openai-agents npm:typescript --min-age 1d --unmarked -n 1
   pkgwhen npm:@types/node@22.0.0
   pkgwhen github-releases:aubepkg/aube --since 30d
 
 REGISTRY is pypi, npm, or github-releases. NAME is the package name, or
 OWNER/REPO for GitHub. Versions are printed newest first by publish date,
 at most 20 unless -n or --all is given; the two contradict each other and
-are not accepted together. With @VERSION, only that version is printed,
-with the time of day, and the options that narrow a list are refused
-rather than ignored.
+are not accepted together. With several packages, one table holds them in
+the order given, with a PACKAGE column, and the options apply to each; if
+any of them fails, stderr names every one that did and nothing is printed.
+With @VERSION, only that version is printed, with the time of day; it takes
+one package, and the options that narrow a list are refused rather than
+ignored.
 
 Options:
   --min-age DUR   only versions published at least DUR ago (1d, 36h, 2w)
   --since DUR     only versions published within the last DUR
                   (--min-age keeps the older side, --since the newer side)
   --unmarked      omit versions marked yanked, deprecated, or pre
-  -n N            print at most N versions (default 20)
+  -n N            print at most N versions of a package (default 20)
   --all           print every version
-  --json          print JSON: an object with a versions array and ISO 8601 timestamps
+  --json          print JSON: an object with a versions array and ISO 8601 timestamps,
+                  or with several packages, a packages array of such objects
                   see README Compatibility for the field contract
   -h, --help      show this help
   -v, --version   show the version
@@ -176,7 +195,8 @@ Exit codes:
   1  the version given with @VERSION does not exist
   2  usage error: fix the flags or the argument
   3  registry error: check the token or the network, then retry
-  4  the package, or the repository on GitHub, does not exist
+  4  the package, or the repository on GitHub, does not exist; with several
+     packages, this code goes before 3
 ```
 
 - Versions are ordered by publish date, not by version number, so a patch to an older line appears where it was published. To compare two versions, ask for each with `@VERSION`.
@@ -194,12 +214,13 @@ From 1.0, a script can rely on the following within a major version. The wording
 
 | What | Promise |
 |---|---|
-| Exit codes | 0 to 4 keep their meanings, and a situation that exits with one code keeps exiting with it. |
+| Exit codes | 0 to 4 keep their meanings, and a situation that exits with one code keeps exiting with it. With several packages, any failure fails the call, and 4 goes before 3. |
 | stdout | The table, the one line, or the JSON document on exit 0, and nothing on any other exit code. No sentences. |
 | stderr | `pkgwhen:` lines: on exit 0, why a table is empty or cut short; otherwise, why the call failed and what to do next. The wording can change. |
 | JSON | `registry`, `name`, `versions`, and `more`, and in each version `version`, `published`, `age_seconds`, `yanked`, `deprecated`, and `prerelease`, keep their names, types, and meanings. `versions` is an array even when empty. Fields can be added, so skip the ones you do not know. |
+| JSON of several packages | `packages` is an array of such objects, in the order given. It is there only when the call names more than one package. |
 | Times | `published` is RFC 3339 in UTC, to the whole second. `age_seconds` is a whole number of seconds, never negative. |
-| Order | Newest publish time first; versions published at the same instant by version string, descending. Never by version number. |
+| Order | Packages as given. Within one, newest publish time first; versions published at the same instant by version string, descending. Never by version number. |
 | `more` | How many versions the count cut, after date and `--unmarked` filters; 0 when nothing was cut. |
 | Date options | `--min-age` keeps versions published at least DUR ago, and `--since` those published within the last DUR. Both edges are inclusive. |
 | `--unmarked` | Removes versions marked `pre`, `yanked`, or `deprecated` before applying the count limit. It can be combined with date options. |

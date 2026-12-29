@@ -230,23 +230,55 @@ func Describe(r Release, now time.Time) string {
 // Table renders the list as aligned columns with a header. Dates are shown
 // to the day; the time of day is in the one-line form and in JSON.
 func Table(rs []Release, now time.Time) string {
-	rows := [][]string{{"VERSION", "PUBLISHED", "AGE"}}
+	rows := [][]string{{"VERSION", "PUBLISHED", "AGE", ""}}
 	for _, r := range rs {
-		rows = append(rows, []string{r.Version, r.Published.UTC().Format("2006-01-02"), Age(now, r.Published), strings.Join(r.Marks(), " ")})
+		rows = append(rows, cells(r, now))
 	}
-	width := make([]int, 3)
+	return align(rows)
+}
+
+// Listing is what one of several packages has to show: its registry and
+// name, its versions in the order to print, and how many the limit cut.
+type Listing struct {
+	Registry string
+	Name     string
+	Releases []Release
+	More     int
+}
+
+// Tables renders the listings as one table, whose first column says which
+// package a row is about.
+func Tables(ls []Listing, now time.Time) string {
+	rows := [][]string{{"PACKAGE", "VERSION", "PUBLISHED", "AGE", ""}}
+	for _, l := range ls {
+		for _, r := range l.Releases {
+			rows = append(rows, append([]string{l.Registry + ":" + l.Name}, cells(r, now)...))
+		}
+	}
+	return align(rows)
+}
+
+// cells are the columns of a table that r fills, its marks last.
+func cells(r Release, now time.Time) []string {
+	return []string{r.Version, r.Published.UTC().Format("2006-01-02"), Age(now, r.Published), strings.Join(r.Marks(), " ")}
+}
+
+// align joins the cells of every row, each as wide as the longest in its
+// column.
+func align(rows [][]string) string {
+	width := make([]int, len(rows[0]))
 	for _, row := range rows {
-		for i := range 3 {
-			width[i] = max(width[i], len(row[i]))
+		for i, cell := range row {
+			width[i] = max(width[i], len(cell))
 		}
 	}
 	var b strings.Builder
 	for _, row := range rows {
-		line := fmt.Sprintf("%-*s  %-*s  %-*s", width[0], row[0], width[1], row[1], width[2], row[2])
-		if len(row) > 3 && row[3] != "" {
-			line += "  " + row[3]
+		var line strings.Builder
+		for i, cell := range row {
+			fmt.Fprintf(&line, "%-*s  ", width[i], cell)
 		}
-		b.WriteString(strings.TrimRight(line, " "))
+		b.WriteString(strings.TrimRight(line.String(), " "))
 		b.WriteByte('\n')
 	}
 	return b.String()
@@ -269,6 +301,14 @@ func More(n int) string {
 	return fmt.Sprintf("%d more versions; pass -n N or --all to see them", n)
 }
 
+// MoreOfSeveral says of how many packages the limit cut versions.
+func MoreOfSeveral(packages int) string {
+	if packages == 1 {
+		return "1 package has more versions; pass -n N or --all to see them"
+	}
+	return fmt.Sprintf("%d packages have more versions; pass -n N or --all to see them", packages)
+}
+
 type document struct {
 	Registry string  `json:"registry"`
 	Name     string  `json:"name"`
@@ -288,8 +328,22 @@ type entry struct {
 // JSON renders the list as one document. Timestamps are ISO 8601 in UTC and
 // age is in whole seconds, so a caller can compare without parsing the table.
 func JSON(registry, name string, rs []Release, more int, now time.Time) string {
-	doc := document{Registry: registry, Name: name, Versions: []entry{}, More: more}
-	for _, r := range rs {
+	return indented(documentOf(Listing{Registry: registry, Name: name, Releases: rs, More: more}, now))
+}
+
+// JSONs renders the listings as one document, whose packages array holds for
+// each what JSON renders for one.
+func JSONs(ls []Listing, now time.Time) string {
+	docs := []document{}
+	for _, l := range ls {
+		docs = append(docs, documentOf(l, now))
+	}
+	return indented(map[string][]document{"packages": docs})
+}
+
+func documentOf(l Listing, now time.Time) document {
+	doc := document{Registry: l.Registry, Name: l.Name, Versions: []entry{}, More: l.More}
+	for _, r := range l.Releases {
 		age := max(now.Sub(r.Published), 0)
 		doc.Versions = append(doc.Versions, entry{
 			Version:    r.Version,
@@ -300,7 +354,11 @@ func JSON(registry, name string, rs []Release, more int, now time.Time) string {
 			Prerelease: r.Prerelease,
 		})
 	}
-	// The document holds only strings, numbers, and booleans, so Marshal
+	return doc
+}
+
+func indented(doc any) string {
+	// A document holds only strings, numbers, and booleans, so Marshal
 	// cannot fail.
 	b, _ := json.MarshalIndent(doc, "", "  ")
 	return string(b) + "\n"
