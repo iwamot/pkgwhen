@@ -14,13 +14,5 @@ func List(name string) (rs []release.Release, archived, found bool, err error) {
 	if err != nil {
 		return nil, false, false, err
 	}
-	switch resp.Status {
-	case 200:
-		rs, archived, err = DecodeIndex(name, resp.Body)
-		return rs, archived, true, err
-	case 404:
-		return nil, false, false, nil
-	default:
-		return nil, false, false, fetch.StatusError(resp, time.Now().UTC())
-	}
+	return readIndex(name, resp, time.Now().UTC())
 }

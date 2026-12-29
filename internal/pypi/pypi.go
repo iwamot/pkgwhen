@@ -18,6 +18,7 @@ import (
 
 	pep440 "github.com/aquasecurity/go-pep440-version"
 
+	"github.com/iwamot/pkgwhen/internal/fetch"
 	"github.com/iwamot/pkgwhen/internal/release"
 )
 
@@ -159,6 +160,20 @@ func newVersionTable(labels []string) versionTable {
 	}
 	slices.SortStableFunc(t, func(a, b parsed) int { return a.version.Compare(b.version) })
 	return slices.CompactFunc(t, func(a, b parsed) bool { return a.version.Equal(b.version) })
+}
+
+// readIndex turns the answer for the project name into releases, and whether
+// the project is archived. found is false when PyPI has no such project.
+func readIndex(name string, resp fetch.Response, now time.Time) (rs []release.Release, archived, found bool, err error) {
+	switch resp.Status {
+	case 200:
+		rs, archived, err = DecodeIndex(name, resp.Body)
+		return rs, archived, true, err
+	case 404:
+		return nil, false, false, nil
+	default:
+		return nil, false, false, fetch.StatusError(resp, now)
+	}
 }
 
 // DecodeIndex turns the project's Simple Index document into releases.

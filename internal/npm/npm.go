@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iwamot/pkgwhen/internal/fetch"
 	"github.com/iwamot/pkgwhen/internal/release"
 )
 
@@ -28,6 +29,20 @@ type packument struct {
 // "/" encoded, which is the form the registry documents.
 func URL(name string) string {
 	return "https://registry.npmjs.org/" + strings.ReplaceAll(name, "/", "%2F")
+}
+
+// readPackument turns the answer for a package into releases. found is false
+// when the registry has no such package.
+func readPackument(resp fetch.Response, now time.Time) (rs []release.Release, found bool, err error) {
+	switch resp.Status {
+	case 200:
+		rs, err = Decode(resp.Body)
+		return rs, true, err
+	case 404:
+		return nil, false, nil
+	default:
+		return nil, false, fetch.StatusError(resp, now)
+	}
 }
 
 // Decode turns the packument into releases. A version missing from the
