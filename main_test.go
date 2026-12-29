@@ -682,11 +682,11 @@ func TestOneOutcomeTellsAMissingVersionFromAMissingPackage(t *testing.T) {
 	eachMissing(func(s spec.Spec, others []release.Release, haveToken, archived bool) {
 		for _, asJSON := range []bool{false, true} {
 			want := outcome{stderr: []string{noVersion(s, others, archived)}, code: 1}
-			if got := oneOutcome(s, asJSON, release.Release{}, lookupNoVersion, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
+			if got := oneOutcome(versionAnswer{spec: s, kind: lookupNoVersion, others: others, archived: archived}, asJSON, now, haveToken); !reflect.DeepEqual(got, want) {
 				t.Fatalf("oneOutcome(%s) = %+v, want %+v", s, got, want)
 			}
 			want = outcome{stderr: []string{noPackage(s, haveToken)}, code: 4}
-			if got := oneOutcome(s, asJSON, release.Release{}, lookupNoPackage, others, now, haveToken, archived); !reflect.DeepEqual(got, want) {
+			if got := oneOutcome(versionAnswer{spec: s, kind: lookupNoPackage, others: others, archived: archived}, asJSON, now, haveToken); !reflect.DeepEqual(got, want) {
 				t.Fatalf("oneOutcome(%s) = %+v, want %+v", s, got, want)
 			}
 		}
@@ -716,13 +716,33 @@ func TestListOutcomeOfAMissingPackage(t *testing.T) {
 func TestOneOutcomePrintsTheVersionFound(t *testing.T) {
 	for _, r := range pool {
 		s := spec.Spec{Registry: "npm", Name: "foo", Version: r.Version}
-		line := oneOutcome(s, false, r, lookupFound, nil, now, false, false)
+		line := oneOutcome(versionAnswer{spec: s, release: r}, false, now, false)
 		if line.stderr != nil || line.code != 0 || strings.Count(line.stdout, "\n") != 1 || !strings.HasPrefix(line.stdout, r.Version+"  ") {
 			t.Errorf("oneOutcome(%v) = %+v", r, line)
 		}
-		document := oneOutcome(s, true, r, lookupFound, nil, now, false, false)
+		document := oneOutcome(versionAnswer{spec: s, release: r}, true, now, false)
 		if got, more := versionsIn(t, document.stdout); !slices.Equal(got, []string{r.Version}) || more != 0 || document.stderr != nil || document.code != 0 {
 			t.Errorf("oneOutcome(%v) as JSON = %+v", r, document)
+		}
+	}
+}
+
+// A registry that gives no answer leaves stdout empty and exits 3, with one
+// line on stderr that names the version asked for and says why, whatever form
+// was asked for.
+func TestOneOutcomeOfARegistryThatFails(t *testing.T) {
+	for _, m := range missingSpecs {
+		s := m.s
+		s.Version = "1.2.3"
+		for _, reason := range []string{"rate limited for 12m", "HTTP 503; the registry is failing, retry later"} {
+			for _, asJSON := range []bool{false, true} {
+				for _, haveToken := range []bool{false, true} {
+					want := outcome{stderr: []string{s.String() + ": " + reason}, code: 3}
+					if got := oneOutcome(versionAnswer{spec: s, err: errors.New(reason)}, asJSON, now, haveToken); !reflect.DeepEqual(got, want) {
+						t.Errorf("oneOutcome(%s) = %+v, want %+v", s, got, want)
+					}
+				}
+			}
 		}
 	}
 }
@@ -835,6 +855,76 @@ func TestListsOutcomeShowsEachAsAlone(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The packages array and the PACKAGE column are there only when the call
+// names more than one package, the same one twice included.
+func TestOutcomeOfHoldsSeveralPackagesOnlyWhenSeveralAreNamed(t *testing.T) {
+	var found []answer
+	for _, r := range answers() {
+		if r.found {
+			found = append(found, r)
+		}
+	}
+	groups := [][]answer{}
+	for _, a := range found {
+		groups = append(groups, []answer{a})
+		for _, b := range found {
+			groups = append(groups, []answer{a, b})
+			for _, c := range found {
+				groups = append(groups, []answer{a, b, c})
+			}
+		}
+	}
+	for _, rs := range groups {
+		for _, limit := range []int{0, 1, 20} {
+			table := outcomeOf(cliArgs{limit: limit}, rs, now, false)
+			if table.code != 0 || strings.HasPrefix(table.stdout, "PACKAGE ") != (len(rs) > 1) {
+				t.Errorf("%d packages: table is %+v", len(rs), table)
+			}
+			document := outcomeOf(cliArgs{limit: limit, asJSON: true}, rs, now, false)
+			var got struct {
+				Name     string
+				Packages []struct{ Name string }
+			}
+			if err := json.Unmarshal([]byte(document.stdout), &got); err != nil || document.code != 0 {
+				t.Fatalf("%d packages: document is %+v, %v", len(rs), document, err)
+			}
+			var names, want []string
+			for _, p := range got.Packages {
+				names = append(names, p.Name)
+			}
+			alone := rs[0].spec.Name
+			if len(rs) > 1 {
+				alone = ""
+				for _, r := range rs {
+					want = append(want, r.spec.Name)
+				}
+			}
+			if got.Name != alone || !slices.Equal(names, want) {
+				t.Errorf("%d packages: document names %q and %q, want %q and %q", len(rs), got.Name, names, alone, want)
+			}
+		}
+	}
+}
+
+// A token is for GitHub alone, wherever it stands among the packages.
+func TestNeedsTokenOnlyForGitHub(t *testing.T) {
+	groups := [][]spec.Spec{nil}
+	for from := 0; len(groups[from]) < 3; from++ {
+		for _, m := range missingSpecs {
+			groups = append(groups, append(slices.Clone(groups[from]), m.s))
+		}
+	}
+	for _, specs := range groups {
+		want := false
+		for _, s := range specs {
+			want = want || strings.HasPrefix(s.String(), "github-releases:")
+		}
+		if got := needsToken(specs); got != want {
+			t.Errorf("needsToken(%v) = %v", specs, got)
 		}
 	}
 }

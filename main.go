@@ -331,27 +331,39 @@ func list(s spec.Spec, token string) ([]release.Release, bool, error) {
 	}
 }
 
-// one fetches the version named in s, and says which half is missing when it
-// is not there. PyPI and npm are read whole, so the version is looked up in
-// the list. GitHub answers a missing version and a missing repository with
-// the same 404, so it reads the list on that path only. The list is
-// returned as others, because the message names the latest version that
-// does exist and nothing else prints it. archived is true for a PyPI project
-// that is archived, which can never get a missing version until it is
-// unarchived.
-func one(s spec.Spec, token string) (r release.Release, kind lookup, others []release.Release, archived bool, err error) {
+// versionAnswer is what the registry said about the version named in spec:
+// the release, which half of the argument is missing, or why there is no
+// answer. others are the versions that do exist when that one does not,
+// because the message names the latest of them and nothing else prints it.
+// archived is true for a PyPI project that is archived, which can never get a
+// missing version until it is unarchived.
+type versionAnswer struct {
+	spec     spec.Spec
+	release  release.Release
+	kind     lookup
+	others   []release.Release
+	archived bool
+	err      error
+}
+
+// one fetches the version named in s. PyPI and npm are read whole, so the
+// version is looked up in the list. GitHub answers a missing version and a
+// missing repository with the same 404, so it reads the list on that path
+// only.
+func one(s spec.Spec, token string) versionAnswer {
+	v := versionAnswer{spec: s}
 	var rs []release.Release
 	var exists bool
 	switch s.Registry {
 	case "pypi":
-		rs, archived, exists, err = pypi.List(s.Name)
+		rs, v.archived, exists, v.err = pypi.List(s.Name)
 	case "npm":
-		rs, exists, err = npm.List(s.Name)
+		rs, exists, v.err = npm.List(s.Name)
 	default:
 		var found bool
-		r, found, err = github.One(s.Name, s.Version, token)
-		if err != nil || found {
-			return r, lookupFound, nil, false, err
+		v.release, found, v.err = github.One(s.Name, s.Version, token)
+		if v.err != nil || found {
+			return v
 		}
 		// The first page answers both questions: whether the repository is
 		// visible at all, and which release is the newest. Only the first,
@@ -359,13 +371,12 @@ func one(s spec.Spec, token string) (r release.Release, kind lookup, others []re
 		// and reading every page each time would spend the 60 requests an
 		// hour allowed without a token within minutes; a release published
 		// late from an old draft can sit on a later page and go unnamed.
-		rs, exists, err = github.FirstPage(s.Name, token)
+		rs, exists, v.err = github.FirstPage(s.Name, token)
 	}
-	if err != nil {
-		return release.Release{}, lookupFound, nil, false, err
+	if v.err == nil {
+		v.release, v.kind, v.others = fromList(s, rs, exists)
 	}
-	r, kind, others = fromList(s, rs, exists)
-	return r, kind, others, archived, nil
+	return v
 }
 
 // notFound words the exit-1 and exit-4 lines. A missing version names the
@@ -421,21 +432,6 @@ type outcome struct {
 	code   int
 }
 
-// oneOutcome answers @VERSION. A version not found prints nothing to
-// stdout, so a caller reading it never mistakes the message for the line.
-func oneOutcome(s spec.Spec, asJSON bool, r release.Release, kind lookup, others []release.Release, now time.Time, haveToken, archived bool) outcome {
-	switch kind {
-	case lookupNoVersion:
-		return outcome{stderr: []string{notFound(s, kind, others, now, haveToken, archived)}, code: exitNoVersion}
-	case lookupNoPackage:
-		return outcome{stderr: []string{notFound(s, kind, others, now, haveToken, false)}, code: exitNoPackage}
-	}
-	if asJSON {
-		return outcome{stdout: release.JSON(s.Registry, s.Name, []release.Release{r}, 0, now)}
-	}
-	return outcome{stdout: release.Line(r, now)}
-}
-
 // answer is what the registry said about one package: its versions, whether
 // it exists at all, or why there is no answer.
 type answer struct {
@@ -455,6 +451,22 @@ func failure(r answer, now time.Time, haveToken bool) (string, int) {
 		return notFound(r.spec, lookupNoPackage, nil, now, haveToken, false), exitNoPackage
 	}
 	return "", exitOK
+}
+
+// oneOutcome answers @VERSION. A version not found prints nothing to
+// stdout, so a caller reading it never mistakes the message for the line.
+func oneOutcome(v versionAnswer, asJSON bool, now time.Time, haveToken bool) outcome {
+	r := answer{spec: v.spec, found: v.kind != lookupNoPackage, err: v.err}
+	if line, code := failure(r, now, haveToken); code != exitOK {
+		return outcome{stderr: []string{line}, code: code}
+	}
+	if v.kind == lookupNoVersion {
+		return outcome{stderr: []string{notFound(v.spec, v.kind, v.others, now, haveToken, v.archived)}, code: exitNoVersion}
+	}
+	if asJSON {
+		return outcome{stdout: release.JSON(v.spec.Registry, v.spec.Name, []release.Release{v.release}, 0, now)}
+	}
+	return outcome{stdout: release.Line(v.release, now)}
 }
 
 // listing is what is shown of an answer, with the lines that say why it is
@@ -528,6 +540,15 @@ func listsOutcome(a cliArgs, rs []answer, now time.Time, haveToken bool) outcome
 	return o
 }
 
+// outcomeOf answers a list of the packages in rs. One package on its own has
+// no PACKAGE column and no packages array around it.
+func outcomeOf(a cliArgs, rs []answer, now time.Time, haveToken bool) outcome {
+	if len(rs) == 1 {
+		return listOutcome(a, rs[0], now, haveToken)
+	}
+	return listsOutcome(a, rs, now, haveToken)
+}
+
 // emit writes o, stderr first so a reason reads before the rows it
 // explains, and returns its exit code.
 func emit(o outcome, stdout, stderr io.Writer) int {
@@ -558,23 +579,19 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	// Read once: Token() may shell out to gh, and the wording of a GitHub
 	// 404 depends on whether one was in hand.
 	var token string
-	if slices.ContainsFunc(a.specs, func(s spec.Spec) bool { return s.Registry == "github-releases" }) {
+	if needsToken(a.specs) {
 		token = github.Token()
 	}
 	if s := a.specs[0]; s.Version != "" {
-		r, kind, others, archived, err := one(s, token)
-		if err != nil {
-			fmt.Fprintf(stderr, "pkgwhen: %s: %v\n", s, err)
-			return exitRegistry
-		}
-		return emit(oneOutcome(s, a.asJSON, r, kind, others, now, token != "", archived), stdout, stderr)
+		return emit(oneOutcome(one(s, token), a.asJSON, now, token != ""), stdout, stderr)
 	}
+	return emit(outcomeOf(a, listAll(a.specs, token), now, token != ""), stdout, stderr)
+}
 
-	answers := listAll(a.specs, token)
-	if len(answers) == 1 {
-		return emit(listOutcome(a, answers[0], now, token != ""), stdout, stderr)
-	}
-	return emit(listsOutcome(a, answers, now, token != ""), stdout, stderr)
+// needsToken reports whether any of specs is on GitHub, the one registry
+// that is asked with a token.
+func needsToken(specs []spec.Spec) bool {
+	return slices.ContainsFunc(specs, func(s spec.Spec) bool { return s.Registry == "github-releases" })
 }
 
 // listAll asks the registries about every package at the same time, and
