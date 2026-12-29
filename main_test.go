@@ -597,7 +597,7 @@ func TestListOutcomeShowsTheNewestThatMatchAndExplainsTheRest(t *testing.T) {
 						t.Fatalf("%v, %+v: document comes with %q, want %q", rs, a, document.stderr, reasons)
 					}
 					if cut > 0 {
-						reasons = append(reasons, fmt.Sprintf("%d more versions; ", cut))
+						reasons = append(reasons, fmt.Sprintf("%d more version", cut))
 					}
 					if !says(table.stderr, reasons) {
 						t.Fatalf("%v, %+v: table comes with %q, want %q", rs, a, table.stderr, reasons)

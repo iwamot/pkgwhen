@@ -3,7 +3,6 @@ package release
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -306,9 +305,14 @@ func TestMoreOfSeveralAgreesWithTheirNumber(t *testing.T) {
 	}
 }
 
-func TestMoreSaysHowManyWereCut(t *testing.T) {
-	for _, n := range []int{1, 2, 3796} {
-		if got, want := More(n), fmt.Sprint(n)+" more versions; pass -n N or --all to see them"; got != want {
+func TestMoreAgreesWithHowManyWereCut(t *testing.T) {
+	for n, want := range map[int]string{
+		1:    "1 more version; pass -n N or --all to see it",
+		2:    "2 more versions; pass -n N or --all to see them",
+		21:   "21 more versions; pass -n N or --all to see them",
+		3796: "3796 more versions; pass -n N or --all to see them",
+	} {
+		if got := More(n); got != want {
 			t.Errorf("More(%d) = %q, want %q", n, got, want)
 		}
 	}
