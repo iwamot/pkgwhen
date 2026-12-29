@@ -1,11 +1,13 @@
 // Package e2e exercises the compiled pkgwhen binary as a subprocess. The
 // other packages test pure functions only; these tests build the actual
 // artifact and verify exit codes and stdout/stderr routing through a real
-// os.Exec boundary. They stay off the network.
+// os.Exec boundary. Only TestPublished uses the network: it asks PyPI, npm,
+// and GitHub themselves. The others stay off it.
 package e2e
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var binPath string
@@ -47,15 +50,22 @@ func runBin(t *testing.T, args ...string) result {
 }
 
 // runBinWith runs the binary with extra environment entries, for the paths
-// that need the process pointed somewhere.
+// that need the process pointed somewhere. A run is given longer than the
+// minute the binary allows one request, so that a registry that never answers
+// is reported in the binary's own words.
 func runBinWith(t *testing.T, extraEnv []string, args ...string) result {
 	t.Helper()
-	cmd := exec.Command(binPath, args...)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, args...)
 	cmd.Env = append(os.Environ(), extraEnv...)
 	var so, se bytes.Buffer
 	cmd.Stdout = &so
 	cmd.Stderr = &se
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("%v did not finish in time", args)
+	}
 	if err == nil {
 		return result{stdout: so.String(), stderr: se.String(), exitCode: 0}
 	}
@@ -84,6 +94,36 @@ func TestInstructions(t *testing.T) {
 	r := runBin(t, "--instructions")
 	if r.exitCode != 0 || !strings.HasPrefix(r.stdout, "To find which versions") || strings.Count(r.stdout, "\n") != 1 {
 		t.Errorf("--instructions = %+v", r)
+	}
+}
+
+// TestPublished asks each real registry when one old version was published.
+// Nothing is fake. These versions are years old and their dates do not move,
+// so a failure means that pkgwhen no longer reads the registry's answer, or,
+// with exit code 3, that the registry could not be asked twice in a row.
+//
+// GitHub is asked with GITHUB_TOKEN, GH_TOKEN, or gh's own token. With none
+// of them it allows 60 requests an hour from one address; once those are
+// spent, the GitHub case fails with exit code 3 and stderr says for how long.
+func TestPublished(t *testing.T) {
+	for _, tt := range []struct{ pkg, version, published string }{
+		{"pypi:six", "1.16.0", "2021-05-05T14:18:17Z"},
+		{"npm:left-pad", "1.3.0", "2018-04-09T01:10:45Z"},
+		{"github-releases:cli/cli", "v2.0.0", "2021-08-24T12:05:24Z"},
+	} {
+		t.Run(tt.pkg, func(t *testing.T) {
+			t.Parallel()
+			arg := tt.pkg + "@" + tt.version
+			r := runBin(t, arg)
+			if r.exitCode == 3 {
+				t.Logf("%s could not be asked, trying once more: %s", arg, r.stderr)
+				r = runBin(t, arg)
+			}
+			// The age and the marks follow, and those can change.
+			if r.exitCode != 0 || !strings.HasPrefix(r.stdout, tt.version+"  "+tt.published+"  ") || r.stderr != "" {
+				t.Errorf("%s = %+v", arg, r)
+			}
+		})
 	}
 }
 
