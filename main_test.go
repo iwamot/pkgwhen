@@ -539,6 +539,85 @@ func TestNotesGiveTheReasonAListIsEmpty(t *testing.T) {
 	}
 }
 
+// What is shown of an answer is its registry and name, the versions inside
+// the window, without the marked ones when those are not wanted, newest first
+// up to the limit, and how many the limit cut. The one reason that comes with
+// it says why there are none, and there is no reason when there are some. The
+// answer itself stays as it was.
+func TestListingIsTheNewestThatMatchOrTheReasonThereAreNone(t *testing.T) {
+	specs := map[spec.Spec]string{
+		{Registry: "pypi", Name: "foo"}:                       "no versions with a publish date",
+		{Registry: "npm", Name: "@types/node"}:                "no versions with a publish date",
+		{Registry: "github-releases", Name: "iwamot/pkgwhen"}: "no releases published (the repository may have tags but no releases)",
+	}
+	for _, rs := range lists() {
+		for _, w := range windows {
+			for _, unmarked := range []bool{false, true} {
+				var inWindow, matching []release.Release
+				// pool is newest first, so what is taken from it is too.
+				for _, r := range pool {
+					if !slices.Contains(rs, r) || !inside(w, r) {
+						continue
+					}
+					inWindow = append(inWindow, r)
+					if !unmarked || !r.Yanked && !r.Deprecated && !r.Prerelease {
+						matching = append(matching, r)
+					}
+				}
+				for _, limit := range []int{0, 1, 2, len(pool), 20} {
+					for s, empty := range specs {
+						var reasons []string
+						switch {
+						case len(rs) == 0:
+							reasons = []string{empty}
+						case len(inWindow) == 0:
+							newest, _ := newestOf(rs)
+							reasons = []string{windowNote(w, newest)}
+						case len(matching) == 0:
+							reasons = []string{"every version left is marked; newest is " + described[inWindow[0].Version] + "; drop --unmarked to see them"}
+						}
+						a := cliArgs{limit: limit, window: w, unmarked: unmarked}
+						saved := slices.Clone(rs)
+						got, why := listing(a, answer{spec: s, releases: rs, found: true}, now)
+						if !slices.Equal(rs, saved) {
+							t.Fatalf("listing changed %v to %v", saved, rs)
+						}
+						if got.Registry != s.Registry || got.Name != s.Name || !slices.Equal(why, reasons) {
+							t.Fatalf("listing(%+v, %s %v) = %+v, %q; want the reasons %q", a, s, rs, got, why, reasons)
+						}
+						shown := len(got.Releases)
+						if shown+got.More != len(matching) || !slices.Equal(got.Releases, matching[:shown]) || limit > 0 && shown > limit || got.More > 0 && shown != limit {
+							t.Fatalf("listing(%+v, %s %v) = %+v, want the first %d of %v", a, s, rs, got, limit, matching)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Versions published at the same instant come by version string, descending,
+// so that 1.9 is before 1.10, in whatever order the registry has them.
+func TestListingOrdersVersionsOfOneInstantByTheirText(t *testing.T) {
+	want := []release.Release{ago("0.1", time.Hour), ago("v1", day), ago("1.9", day), ago("1.10", day), ago("1.1", day), ago("9.0", 2*day)}
+	orders := [][]release.Release{nil}
+	for _, r := range want {
+		var next [][]release.Release
+		for _, order := range orders {
+			for i := range len(order) + 1 {
+				next = append(next, slices.Insert(slices.Clone(order), i, r))
+			}
+		}
+		orders = next
+	}
+	for _, rs := range orders {
+		got, why := listing(cliArgs{}, answer{spec: spec.Spec{Registry: "npm", Name: "foo"}, releases: rs, found: true}, now)
+		if !reflect.DeepEqual(got, release.Listing{Registry: "npm", Name: "foo", Releases: want}) || why != nil {
+			t.Fatalf("listing(%v) = %+v, %q; want %v", rs, got, why, want)
+		}
+	}
+}
+
 // A list shows the versions inside the window, without the marked ones when
 // those are not wanted, newest first, up to the limit. What was cut is
 // counted, in the document or on stderr next to a table, and an empty result

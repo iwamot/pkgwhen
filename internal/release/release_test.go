@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var now = time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC)
@@ -166,6 +167,107 @@ func TestLineReadsBackAsTheRelease(t *testing.T) {
 	}
 }
 
+// zones are places a time can be given in: the registries write UTC, but a
+// time with an offset is as good.
+var zones = []*time.Location{time.UTC, time.FixedZone("", 14*60*60), time.FixedZone("", -12*60*60), time.FixedZone("", 5*60*60+45*60)}
+
+// The cells of a release are its version, the day in UTC it was published on,
+// its age, and its marks, whatever zone the time is given in. A day begins at
+// midnight and holds all of its last second.
+func TestCellsAreTheVersionTheDayTheAgeAndTheMarks(t *testing.T) {
+	midnight := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	all := append(samples(),
+		sample{Release{Version: "v1.0.0", Published: midnight}, nil, "5d"},
+		sample{Release{Version: "日本語", Published: midnight.Add(-1), Prerelease: true}, []string{"pre"}, "5d"},
+	)
+	for _, r := range all {
+		for _, zone := range zones {
+			given := r.Release
+			given.Published = r.Published.In(zone)
+			got := cells(given, now)
+			if len(got) != 4 || got[0] != r.Version || got[2] != r.age || got[3] != strings.Join(r.marks, " ") {
+				t.Fatalf("cells(%+v) = %q", given, got)
+			}
+			start, err := time.Parse("2006-01-02", got[1])
+			if into := r.Published.Sub(start); err != nil || into < 0 || into >= day {
+				t.Errorf("cells(%+v) has the day %q", given, got[1])
+			}
+		}
+	}
+}
+
+// Rows are lines whose cells start at the same character in every line, at
+// least two spaces after the cell before, and no line ends with a space. The
+// last column has no header in a table, so it is found from the end of the
+// lines that have something in it.
+func TestAlignStartsTheCellsOfAColumnTogether(t *testing.T) {
+	contents := []string{"", "1", "2.0.0-rc.1", "yanked pre", "日本語", "é"}
+	for _, header := range [][]string{{""}, {"ONE", ""}, {"ONE", "TWO", ""}} {
+		last := len(header) - 1
+		bodies := [][]string{nil}
+		for range header {
+			var next [][]string
+			for _, row := range bodies {
+				for _, cell := range contents {
+					next = append(next, append(slices.Clone(row), cell))
+				}
+			}
+			bodies = next
+		}
+		tables := [][][]string{{header}}
+		for i, row := range bodies {
+			tables = append(tables, [][]string{header, row})
+			for _, other := range bodies[i:] {
+				tables = append(tables, [][]string{header, row, other}, [][]string{header, other, row})
+			}
+		}
+		for _, rows := range tables {
+			var given [][]string
+			for _, row := range rows {
+				given = append(given, slices.Clone(row))
+			}
+			got := align(rows)
+			if !reflect.DeepEqual(rows, given) {
+				t.Fatalf("align changed %q to %q", given, rows)
+			}
+			lines := strings.Split(got, "\n")
+			if len(lines) != len(rows)+1 || lines[len(rows)] != "" {
+				t.Fatalf("align(%q) =\n%s", rows, got)
+			}
+			var starts []int
+			for _, name := range header[:last] {
+				starts = append(starts, strings.Index(lines[0], name))
+			}
+			for i, row := range rows {
+				if row[last] != "" {
+					starts = append(starts, utf8.RuneCountInString(lines[i])-utf8.RuneCountInString(row[last]))
+					break
+				}
+			}
+			for i, row := range rows {
+				line := []rune(lines[i])
+				if len(line) > 0 && line[len(line)-1] == ' ' {
+					t.Fatalf("align(%q) has a line that ends with a space: %q", rows, lines[i])
+				}
+				// Written out from the starts, the row is the line again.
+				var want []rune
+				for column, start := range starts {
+					if column > 0 && start < len(want)+2 {
+						t.Fatalf("align(%q) =\n%s\nwith column %d too close to %q", rows, got, column, row[column-1])
+					}
+					for len(want) < start {
+						want = append(want, ' ')
+					}
+					want = append(want, []rune(row[column])...)
+				}
+				if strings.TrimRight(string(want), " ") != lines[i] {
+					t.Fatalf("align(%q) =\n%s\nwant line %d to be %q", rows, got, i, string(want))
+				}
+			}
+		}
+	}
+}
+
 // Every column of a table starts where its header does, two spaces past the
 // longest cell of the column before it, and no line ends with a space. The
 // rows are the releases in the order given.
@@ -204,6 +306,102 @@ func TestTableLinesUpWhatItIsGiven(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The document of a listing has its registry, its name, how many were cut, and
+// its versions in the order given, as an array even when there are none. A
+// time is the UTC second it falls in, and an age is the whole seconds that
+// have passed, which are none for the future.
+func TestDocumentOfHoldsTheListing(t *testing.T) {
+	all := samples()
+	for from := range all {
+		for size := 0; size <= 2 && from+size <= len(all); size++ {
+			for _, zone := range zones {
+				l := Listing{Registry: "github-releases", Name: "o/日本語", Releases: slices.Clone(releasesOf(all[from : from+size])), More: from}
+				for i := range l.Releases {
+					l.Releases[i].Published = l.Releases[i].Published.In(zone)
+				}
+				given := slices.Clone(l.Releases)
+				got := documentOf(l, now)
+				if !slices.Equal(l.Releases, given) {
+					t.Fatalf("documentOf changed %v to %v", given, l.Releases)
+				}
+				if got.Versions == nil || len(got.Versions) != size {
+					t.Fatalf("documentOf(%+v) = %+v", l, got)
+				}
+				want := document{Registry: "github-releases", Name: "o/日本語", Versions: []entry{}, More: from}
+				for i, r := range given {
+					e := got.Versions[i]
+					second, err := time.Parse("2006-01-02T15:04:05Z", e.Published)
+					if into := r.Published.Sub(second); err != nil || into < 0 || into >= time.Second {
+						t.Errorf("documentOf(%+v) has the time %q", l, e.Published)
+					}
+					rest := max(now.Sub(r.Published), 0) - time.Duration(e.AgeSeconds)*time.Second
+					if e.AgeSeconds < 0 || rest < 0 || rest >= time.Second {
+						t.Errorf("documentOf(%+v) has the age %d", l, e.AgeSeconds)
+					}
+					want.Versions = append(want.Versions, entry{
+						Version: r.Version, Published: e.Published, AgeSeconds: e.AgeSeconds,
+						Yanked: r.Yanked, Deprecated: r.Deprecated, Prerelease: r.Prerelease,
+					})
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("documentOf(%+v) = %+v, want %+v", l, got, want)
+				}
+			}
+		}
+	}
+}
+
+// A document is written as JSON that reads back as the same document, one
+// line for each field, two spaces deeper for each object or array it is in,
+// and one newline after it. Text that JSON has to escape comes back whole.
+func TestIndentedReadsBackAsTheDocument(t *testing.T) {
+	texts := []string{"", "openai-agents", "@types/node", `a"b`, `a\b`, "<a>&b", "{", "[", "a\nb\tc", "\x00", "\u2028", "日本語", "🎉"}
+	var docs []document
+	for _, name := range texts {
+		for _, version := range texts {
+			versions := []entry{}
+			for size := range 3 {
+				docs = append(docs, document{Registry: "npm", Name: name, Versions: slices.Clone(versions), More: size})
+				versions = append(versions, entry{Version: version, Published: "2026-08-19T13:45:19Z", AgeSeconds: 1557272, Yanked: size == 0, Deprecated: size == 1})
+			}
+		}
+	}
+	laidOut := func(got string) {
+		text, ok := strings.CutSuffix(got, "\n")
+		depth := 0
+		for line := range strings.SplitSeq(text, "\n") {
+			said := strings.TrimLeft(line, " ")
+			if strings.HasPrefix(said, "}") || strings.HasPrefix(said, "]") {
+				depth--
+			}
+			if said == "" || len(line)-len(said) != 2*depth {
+				t.Fatalf("the line %q is out of place in\n%s", line, got)
+			}
+			if strings.HasSuffix(said, "{") || strings.HasSuffix(said, "[") {
+				depth++
+			}
+		}
+		if !ok || depth != 0 {
+			t.Fatalf("%q does not end as a document", got)
+		}
+	}
+	for i, doc := range docs {
+		one := indented(doc)
+		laidOut(one)
+		var back document
+		if err := json.Unmarshal([]byte(one), &back); err != nil || !reflect.DeepEqual(back, doc) {
+			t.Fatalf("indented(%+v) = %s: %v", doc, one, err)
+		}
+		packages := map[string][]document{"packages": docs[i:min(i+2, len(docs))]}
+		several := indented(packages)
+		laidOut(several)
+		var all map[string][]document
+		if err := json.Unmarshal([]byte(several), &all); err != nil || !reflect.DeepEqual(all, packages) {
+			t.Fatalf("indented(%+v) = %s: %v", packages, several, err)
 		}
 	}
 }

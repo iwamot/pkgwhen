@@ -3,6 +3,7 @@ package github
 import (
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,44 @@ var tags = []string{
 // whole too, so that they are not taken for another endpoint.
 var repos = []string{
 	"aubepkg/aube", "a/b.c-d_e", "cli/cli#x", "cli/cli?x=1", "cli/cli%20", "cli/cli%zz", "cli/a b", "c#li/cli", "c?li/cli", "cli/日本語",
+}
+
+// repoPath is an address of two path segments under /repos, in the characters
+// RFC 3986 lets a segment hold: any other is written as a percent escape.
+var repoPath = regexp.MustCompile(`^https://api\.github\.com/repos/((?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-F]{2})+)/((?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-F]{2})+)$`)
+
+// The address holds the owner and the repository as one segment each, and
+// both read back as given. Names GitHub can have need no escape: an owner is
+// letters, digits, and hyphens, up to 39 of them, and a repository can have
+// dots and underscores as well, up to 100.
+func TestRepoURLHoldsTheOwnerAndTheRepositoryAsASegmentEach(t *testing.T) {
+	valid := map[string]bool{}
+	var owners, names []string
+	for _, owner := range []string{"a", "0", "iwamot", "Astral-SH", "a-b-c", strings.Repeat("o", 39)} {
+		valid[owner] = true
+		owners = append(owners, owner)
+	}
+	for _, name := range []string{"r", "7", "uv", ".github", "b.c-d_e", "-", "_", "...", "R.js", strings.Repeat("r", 100)} {
+		valid[name] = true
+		names = append(names, name)
+	}
+	awkward := []string{"a#b", "#", "a?b=1", "?", "a%20", "%", "%zz", "%2F", "a b", " ", "a+b", "a:b", "@a", "a;b", "a&b=c", `a"b`, `a\b`, "a[0]", "<a>", "a\nb", "日本語", "é", "🎉"}
+	for _, owner := range append(owners, awkward...) {
+		for _, name := range append(names, awkward...) {
+			got := repoURL(owner + "/" + name)
+			segments := repoPath.FindStringSubmatch(got)
+			if segments == nil {
+				t.Errorf("repoURL(%q) = %q", owner+"/"+name, got)
+				continue
+			}
+			for i, want := range []string{owner, name} {
+				back, err := url.PathUnescape(segments[i+1])
+				if err != nil || back != want || valid[want] && segments[i+1] != want {
+					t.Errorf("repoURL(%q) = %q, where %q does not stand for %q", owner+"/"+name, got, segments[i+1], want)
+				}
+			}
+		}
+	}
 }
 
 // The list is under the repository and asks for the largest page.
