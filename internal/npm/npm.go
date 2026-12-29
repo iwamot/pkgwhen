@@ -3,7 +3,8 @@
 // The full packument is fetched, not the abbreviated one, because only the
 // full one carries the time map that holds each version's publish date.
 // Versions are the keys of "versions"; the time map also holds "created",
-// "modified", and unpublished versions, which are not versions to list.
+// "modified", and unpublished versions, which are not versions to list, and
+// under "unpublished" an object that says when the whole package was.
 package npm
 
 import (
@@ -22,7 +23,7 @@ type packument struct {
 		// undeprecate, and some old documents carry a boolean.
 		Deprecated json.RawMessage `json:"deprecated"`
 	} `json:"versions"`
-	Time map[string]string `json:"time"`
+	Time map[string]json.RawMessage `json:"time"`
 }
 
 // URL is the packument endpoint. A scoped name keeps its "@" and has its
@@ -32,12 +33,13 @@ func URL(name string) string {
 }
 
 // readPackument turns the answer for a package into releases. found is false
-// when the registry has no such package.
+// when the registry has no such package. One that was unpublished whole still
+// has a document, with no versions in it, and npm answers for it as it does
+// for a package that never was.
 func readPackument(resp fetch.Response, now time.Time) (rs []release.Release, found bool, err error) {
 	switch resp.Status {
 	case 200:
-		rs, err = Decode(resp.Body)
-		return rs, true, err
+		return Decode(resp.Body)
 	case 404:
 		return nil, false, nil
 	default:
@@ -46,21 +48,24 @@ func readPackument(resp fetch.Response, now time.Time) (rs []release.Release, fo
 }
 
 // Decode turns the packument into releases. A version missing from the
-// time map has no known publish date and is left out.
-func Decode(data []byte) ([]release.Release, error) {
+// time map has no known publish date and is left out. published is false when
+// the package was unpublished and nothing has been published since.
+func Decode(data []byte) (out []release.Release, published bool, err error) {
 	var p packument
 	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out []release.Release
+	if _, gone := p.Time["unpublished"]; gone && len(p.Versions) == 0 {
+		return nil, false, nil
+	}
 	for v, info := range p.Versions {
 		stamp, ok := p.Time[v]
 		if !ok {
 			continue
 		}
-		t, err := time.Parse(time.RFC3339Nano, stamp)
-		if err != nil {
-			return nil, fmt.Errorf("version %s: %w", v, err)
+		var t time.Time
+		if err := json.Unmarshal(stamp, &t); err != nil {
+			return nil, false, fmt.Errorf("version %s: %w", v, err)
 		}
 		out = append(out, release.Release{
 			Version:    v,
@@ -69,7 +74,7 @@ func Decode(data []byte) ([]release.Release, error) {
 			Prerelease: IsPrerelease(v),
 		})
 	}
-	return out, nil
+	return out, true, nil
 }
 
 func isDeprecated(raw json.RawMessage) bool {

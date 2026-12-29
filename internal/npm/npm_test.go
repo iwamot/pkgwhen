@@ -64,7 +64,8 @@ func TestIsDeprecatedReadsWhetherThereIsANotice(t *testing.T) {
 }
 
 // A packument gives one release for every version with a publish date,
-// whatever else its time map holds, deprecated when it carries a notice.
+// whatever else its time map holds, deprecated when it carries a notice. One
+// with no version in it was unpublished where the time map says so.
 func TestDecodeGivesTheVersionsWithADate(t *testing.T) {
 	stamps := []struct {
 		text string
@@ -98,7 +99,11 @@ func TestDecodeGivesTheVersionsWithADate(t *testing.T) {
 	for from := range all {
 		for to := from; to <= len(all); to++ {
 			versions := map[string]map[string]json.RawMessage{}
-			times := map[string]string{"created": "2020-01-01T00:00:00.000Z", "modified": "not a time", "8.8.8": "2021-01-01T00:00:00.000Z"}
+			times := map[string]any{"created": "2020-01-01T00:00:00.000Z", "modified": "not a time", "8.8.8": "2021-01-01T00:00:00.000Z"}
+			unpublished := (from+to)%2 == 0
+			if unpublished {
+				times["unpublished"] = map[string]any{"time": "2021-11-10T07:33:29.166Z", "versions": []string{"8.8.8"}}
+			}
 			var want []release.Release
 			for _, p := range all[from:to] {
 				versions[p.want.Version] = p.version
@@ -111,9 +116,12 @@ func TestDecodeGivesTheVersionsWithADate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := Decode(data)
+			got, published, err := Decode(data)
 			if err != nil {
 				t.Fatalf("Decode(%s): %v", data, err)
+			}
+			if want := !unpublished || len(versions) > 0; published != want {
+				t.Fatalf("Decode(%s) says published %v, want %v", data, published, want)
 			}
 			byVersion := func(a, b release.Release) int { return strings.Compare(a.Version, b.Version) }
 			slices.SortFunc(got, byVersion)
@@ -140,20 +148,20 @@ func TestDecodeRefusesWhatItCannotRead(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, err := Decode(data); err == nil || !strings.HasPrefix(err.Error(), "version "+bad+": ") {
+			if got, _, err := Decode(data); err == nil || !strings.HasPrefix(err.Error(), "version "+bad+": ") {
 				t.Errorf("Decode(%s) = %v, %v; want an error that names %s", data, got, err, bad)
 			}
 		}
 	}
 	for _, data := range []string{"[]", "", "not json", `"x"`, `{"versions": []}`} {
-		if got, err := Decode([]byte(data)); err == nil {
+		if got, _, err := Decode([]byte(data)); err == nil {
 			t.Errorf("Decode(%s) = %v, want an error", data, got)
 		}
 	}
 }
 
-// The status alone says whether there is a package: a 200 has one, even with
-// no versions in it, a 404 has none, and any other is an error, whatever the
+// The status says whether there is a package: a 200 has one, even with no
+// versions in it, unless it was unpublished whole, a 404 has none, and any other is an error, whatever the
 // body holds. Only the body of a 200 is read, and a limit says the wait from
 // now.
 func TestReadPackumentGoesByTheStatus(t *testing.T) {
@@ -163,10 +171,12 @@ func TestReadPackumentGoesByTheStatus(t *testing.T) {
 		data string
 		want []release.Release
 		bad  bool
+		gone bool
 	}{
 		{data: `{"versions": {"1.0.0": {}}, "time": {"1.0.0": "2026-08-29T11:02:14.000Z"}}`,
 			want: []release.Release{{Version: "1.0.0", Published: time.Date(2026, 8, 29, 11, 2, 14, 0, time.UTC)}}},
 		{data: `{"versions": {}, "time": {}}`},
+		{data: `{"time": {"0.0.0": "2021-11-10T07:23:07.849Z", "unpublished": {"time": "2021-11-10T07:33:29.166Z", "versions": ["0.0.0"]}}}`, gone: true},
 		{data: `{"error": "Not found"}`},
 		{data: "", bad: true},
 		{data: "<html>", bad: true},
@@ -175,7 +185,7 @@ func TestReadPackumentGoesByTheStatus(t *testing.T) {
 			resp := fetch.Response{Status: status, Body: []byte(body.data), RateLimitRemaining: "0", RateLimitReset: reset}
 			rs, found, err := readPackument(resp, now)
 			if status == 200 && !body.bad {
-				if err != nil || !found || !slices.Equal(rs, body.want) {
+				if err != nil || found == body.gone || !slices.Equal(rs, body.want) {
 					t.Errorf("HTTP 200 with %q = %v, %v, %v; want %v", body.data, rs, found, err, body.want)
 				}
 				continue

@@ -28,7 +28,7 @@ func TestDecodeAgreesWithSemver(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range recorded.Documents {
-		got, err := Decode(d.Document)
+		got, _, err := Decode(d.Document)
 		if err != nil {
 			t.Errorf("%s: %v", d.Package, err)
 			continue
