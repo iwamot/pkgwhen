@@ -1,6 +1,7 @@
 package github
 
 import (
+	"cmp"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,10 +15,8 @@ import (
 // `gh auth token`, else "". Without one the API allows 60 requests an hour
 // and hides draft releases, which is enough for a public repository.
 func Token() string {
-	for _, name := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
-		if v := os.Getenv(name); v != "" {
-			return v
-		}
+	if token := cmp.Or(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN")); token != "" {
+		return token
 	}
 	out, err := exec.Command("gh", "auth", "token").Output()
 	if err != nil {
