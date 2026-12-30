@@ -23,22 +23,18 @@ import (
 	"github.com/iwamot/pkgwhen/internal/release"
 )
 
-type yanked bool
-
-// UnmarshalJSON reads PEP 592's field, which is false, true, or the reason
-// the file was yanked.
-func (y *yanked) UnmarshalJSON(data []byte) error {
+// readYanked reads PEP 592's field, which is false, true, or the reason the
+// file was yanked.
+func readYanked(data []byte) (bool, error) {
 	var b bool
 	if json.Unmarshal(data, &b) == nil {
-		*y = yanked(b)
-		return nil
+		return b, nil
 	}
 	var reason string
 	if err := json.Unmarshal(data, &reason); err != nil {
-		return err
+		return false, err
 	}
-	*y = true
-	return nil
+	return true, nil
 }
 
 type file struct {
@@ -95,21 +91,35 @@ func sdistStem(filename string) (stem string, ok bool) {
 // for the project name. ok is false for a file uv does not count: another
 // format, or a name that belongs to another project.
 func fileVersion(filename, name string) (v string, ok bool) {
-	name = normalizeName(name)
-	if stem, isWheel := strings.CutSuffix(filename, ".whl"); isWheel {
-		// name-version(-build)?-python-abi-platform(-variant)?
-		parts := strings.Split(stem, "-")
-		if len(parts) < 5 || len(parts) > 7 || normalizeName(parts[0]) != name {
-			return "", false
-		}
-		return parts[1], true
+	normalized := normalizeName(name)
+	if stem, ok := strings.CutSuffix(filename, ".whl"); ok {
+		return wheelVersion(stem, normalized)
 	}
-	stem, ok := sdistStem(filename)
-	// The name is matched by length, since the version can hold a dash.
-	if !ok || len(stem) <= len(name)+1 || stem[len(name)] != '-' || !sameName(stem[:len(name)], name) {
+	if stem, ok := sdistStem(filename); ok {
+		return sdistVersion(stem, normalized)
+	}
+	return "", false
+}
+
+// wheelVersion is the version in a wheel's file name without its extension,
+// which is name-version(-build)?-python-abi-platform(-variant)?.
+func wheelVersion(stem, normalized string) (v string, ok bool) {
+	parts := strings.Split(stem, "-")
+	if len(parts) < 5 || len(parts) > 7 || normalizeName(parts[0]) != normalized {
 		return "", false
 	}
-	return stem[len(name)+1:], true
+	return parts[1], true
+}
+
+// sdistVersion is the version in a source distribution's file name without
+// its extension, which is name-version. The name is matched by length, since
+// the version can hold a dash.
+func sdistVersion(stem, normalized string) (v string, ok bool) {
+	at := len(normalized)
+	if len(stem) <= at+1 || stem[at] != '-' || !sameName(stem[:at], normalized) {
+		return "", false
+	}
+	return stem[at+1:], true
 }
 
 // sameName compares a name as written in a file name with a normalized
@@ -144,10 +154,25 @@ type parsed struct {
 // looked up for another.
 type versionTable []parsed
 
-// find is where v sits in the table, which holds it.
-func (t versionTable) find(v pep440.Version) int {
-	i, _ := slices.BinarySearchFunc(t, v, func(p parsed, v pep440.Version) int { return p.version.Compare(v) })
-	return i
+// compareVersions orders versions as PEP 440 does. The zero Version, which
+// names none and which the parser does not compare, comes before every other.
+func compareVersions(a, b pep440.Version) int {
+	aIsZero, bIsZero := a.String() == "", b.String() == ""
+	switch {
+	case aIsZero && bIsZero:
+		return 0
+	case aIsZero:
+		return -1
+	case bIsZero:
+		return 1
+	}
+	return a.Compare(b)
+}
+
+// find is where v sits in the table. ok is false when the table does not hold
+// it.
+func (t versionTable) find(v pep440.Version) (i int, ok bool) {
+	return slices.BinarySearchFunc(t, v, func(p parsed, v pep440.Version) int { return compareVersions(p.version, v) })
 }
 
 // newVersionTable keeps the first spelling of each version, so a version
@@ -161,8 +186,8 @@ func newVersionTable(labels []string) versionTable {
 		}
 		t = append(t, parsed{v, l})
 	}
-	slices.SortStableFunc(t, func(a, b parsed) int { return a.version.Compare(b.version) })
-	return slices.CompactFunc(t, func(a, b parsed) bool { return a.version.Equal(b.version) })
+	slices.SortStableFunc(t, func(a, b parsed) int { return compareVersions(a.version, b.version) })
+	return slices.CompactFunc(t, func(a, b parsed) bool { return compareVersions(a.version, b.version) == 0 })
 }
 
 // readIndex turns the answer for the project name into releases, and whether
@@ -179,58 +204,101 @@ func readIndex(name string, resp fetch.Response, now time.Time) (rs []release.Re
 	}
 }
 
-// DecodeIndex turns the project's Simple Index document into releases.
-// Files uv would not read, and versions that are not PEP 440, are left out,
-// and so are versions with no files. archived is true when PEP 792 marks
-// the project archived, which blocks new uploads.
+// DecodeIndex turns the project's Simple Index document into releases, in
+// PEP 440 order. Files uv would not read, and versions that are not PEP 440,
+// are left out, and so are versions with no files. archived is true when
+// PEP 792 marks the project archived, which blocks new uploads.
 func DecodeIndex(name string, data []byte) (rs []release.Release, archived bool, err error) {
 	var idx index
 	if err := json.Unmarshal(data, &idx); err != nil {
 		return nil, false, fetch.NotTheDocument(err)
 	}
-	type counted struct {
-		file    file
-		version pep440.Version
+	us, err := uploads(name, idx.Files)
+	if err != nil {
+		return nil, false, err
 	}
-	labels := idx.Versions
-	var files []counted
-	for _, f := range idx.Files {
-		s, ok := fileVersion(f.Filename, name)
-		if !ok {
-			continue
-		}
-		v, err := pep440.Parse(s)
+	return releases(newVersionTable(labels(idx.Versions, us)), us), idx.ProjectStatus.Status == "archived", nil
+}
+
+// upload is a file that counts, with what it says about its version.
+type upload struct {
+	version   pep440.Version
+	published time.Time
+	yanked    bool
+}
+
+// uploads are the files of the project name that count.
+func uploads(name string, files []file) ([]upload, error) {
+	var us []upload
+	for _, f := range files {
+		u, counts, err := readFile(name, f)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		files = append(files, counted{f, v})
-		labels = append(labels, v.String())
-	}
-	table := newVersionTable(labels)
-	byIndex := map[int]*release.Release{}
-	for _, c := range files {
-		i := table.find(c.version)
-		t, err := time.Parse(time.RFC3339Nano, c.file.UploadTime)
-		if err != nil {
-			return nil, false, fmt.Errorf("%s: %w", c.file.Filename, err)
-		}
-		r, seen := byIndex[i]
-		if !seen {
-			r = &release.Release{Version: table[i].label, Published: t, Prerelease: table[i].version.IsPreRelease()}
-			byIndex[i] = r
-		}
-		if t.Before(r.Published) {
-			r.Published = t
-		}
-		if c.file.Yanked {
-			r.Yanked = true
+		if counts {
+			us = append(us, u)
 		}
 	}
-	rs = make([]release.Release, 0, len(byIndex))
-	for _, r := range byIndex {
-		rs = append(rs, *r)
+	return us, nil
+}
+
+// readFile reads one file of the project name. counts is false when uv would
+// not read it, or its version is not PEP 440: what else it says is not looked
+// at then.
+func readFile(name string, f file) (u upload, counts bool, err error) {
+	text, ok := fileVersion(f.Filename, name)
+	if !ok {
+		return upload{}, false, nil
 	}
-	return rs, idx.ProjectStatus.Status == "archived", nil
+	v, err := pep440.Parse(text)
+	if err != nil {
+		return upload{}, false, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, f.UploadTime)
+	if err != nil {
+		return upload{}, false, fmt.Errorf("%s: %w", f.Filename, err)
+	}
+	return upload{version: v, published: t.UTC(), yanked: bool(f.Yanked)}, true, nil
+}
+
+// labels are the versions as the project lists them, and then in normal form
+// as its files name them.
+func labels(listed []string, us []upload) []string {
+	out := slices.Clone(listed)
+	for _, u := range us {
+		out = append(out, u.version.String())
+	}
+	return out
+}
+
+// releases gives one release for each version in table that has uploads.
+func releases(table versionTable, us []upload) []release.Release {
+	ofVersion := make([][]upload, len(table))
+	for _, u := range us {
+		if i, ok := table.find(u.version); ok {
+			ofVersion[i] = append(ofVersion[i], u)
+		}
+	}
+	var rs []release.Release
+	for i, p := range table {
+		if len(ofVersion[i]) > 0 {
+			rs = append(rs, releaseOf(p, ofVersion[i]))
+		}
+	}
+	return rs
+}
+
+// releaseOf is the version p with what its uploads say: published when the
+// first of them was, and yanked when any of them is.
+func releaseOf(p parsed, us []upload) release.Release {
+	r := release.Release{Version: p.label, Prerelease: p.version.IsPreRelease()}
+	for i, u := range us {
+		if i == 0 || u.published.Before(r.Published) {
+			r.Published = u.published
+		}
+		r.Yanked = r.Yanked || u.yanked
+	}
+	return r
 }
 
 // Find is the release whose version equals v under PEP 440, so that 2.32
@@ -241,7 +309,7 @@ func Find(rs []release.Release, v string) (r release.Release, ok bool) {
 		return release.Release{}, false
 	}
 	for _, c := range rs {
-		if got, err := pep440.Parse(c.Version); err == nil && got.Equal(want) {
+		if got, err := pep440.Parse(c.Version); err == nil && compareVersions(got, want) == 0 {
 			return c, true
 		}
 	}

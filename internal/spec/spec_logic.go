@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// Registries lists the accepted registry names, in help order.
-var Registries = []string{"pypi", "npm", "github-releases"}
+// registries lists the accepted registry names, in help order.
+var registries = []string{"pypi", "npm", "github-releases"}
 
 // npmName is what the npm registry takes as a package name, as
 // validate-npm-package-name has it for packages old and new. The registry
@@ -38,10 +38,10 @@ func (s Spec) String() string {
 func Parse(arg string) (Spec, error) {
 	registry, rest, ok := strings.Cut(arg, ":")
 	if !ok || registry == "" {
-		return Spec{}, fmt.Errorf("%q: want REGISTRY:NAME[@VERSION], where REGISTRY is %s", arg, strings.Join(Registries, ", "))
+		return Spec{}, fmt.Errorf("%q: want REGISTRY:NAME[@VERSION], where REGISTRY is %s", arg, strings.Join(registries, ", "))
 	}
-	if !slices.Contains(Registries, registry) {
-		return Spec{}, fmt.Errorf("unknown registry %q: want %s", registry, strings.Join(Registries, ", "))
+	if !slices.Contains(registries, registry) {
+		return Spec{}, fmt.Errorf("unknown registry %q: want %s", registry, strings.Join(registries, ", "))
 	}
 	s := Spec{Registry: registry, Name: rest}
 	if at := strings.LastIndex(rest, "@"); at > 0 {
@@ -50,17 +50,28 @@ func Parse(arg string) (Spec, error) {
 			return Spec{}, fmt.Errorf("%q: nothing after @", arg)
 		}
 	}
-	if s.Name == "" {
-		return Spec{}, fmt.Errorf("%q: no package name after the %s: prefix", arg, registry)
-	}
-	if registry == "npm" && !npmName.MatchString(s.Name) {
-		return Spec{}, fmt.Errorf("%q: not an npm package name; want NAME or @SCOPE/NAME", arg)
-	}
-	if registry == "github-releases" {
-		owner, repo, ok := strings.Cut(s.Name, "/")
-		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
-			return Spec{}, fmt.Errorf("%q: github-releases wants OWNER/REPO", arg)
-		}
+	if wrong := nameProblem(s.Registry, s.Name); wrong != "" {
+		return Spec{}, fmt.Errorf("%q: %s", arg, wrong)
 	}
 	return s, nil
+}
+
+// nameProblem words why registry has no package that could be called name, or
+// is "" when it could have one.
+func nameProblem(registry, name string) string {
+	switch {
+	case name == "":
+		return fmt.Sprintf("no package name after the %s: prefix", registry)
+	case registry == "npm" && !npmName.MatchString(name):
+		return "not an npm package name; want NAME or @SCOPE/NAME"
+	case registry == "github-releases" && !isOwnerAndRepo(name):
+		return "github-releases wants OWNER/REPO"
+	}
+	return ""
+}
+
+// isOwnerAndRepo reports whether name is two parts with one "/" between them.
+func isOwnerAndRepo(name string) bool {
+	owner, repo, ok := strings.Cut(name, "/")
+	return ok && owner != "" && repo != "" && !strings.Contains(repo, "/")
 }

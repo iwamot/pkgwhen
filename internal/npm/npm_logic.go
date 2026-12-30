@@ -10,7 +10,9 @@ package npm
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,8 +53,10 @@ func readPackument(resp fetch.Response, now time.Time) (rs []release.Release, fo
 }
 
 // Decode turns the packument into releases. A version missing from the
-// time map has no known publish date and is left out. published is false when
-// the package was unpublished and nothing has been published since.
+// time map, or null in it, has no known publish date and is left out. The rest
+// are in order of their text, so that the same document always gives the same
+// answer. published is false when the package was unpublished and nothing has
+// been published since.
 func Decode(data []byte) (out []release.Release, published bool, err error) {
 	var p packument
 	if err := json.Unmarshal(data, &p); err != nil {
@@ -61,9 +65,9 @@ func Decode(data []byte) (out []release.Release, published bool, err error) {
 	if _, gone := p.Time["unpublished"]; gone && len(p.Versions) == 0 {
 		return nil, false, nil
 	}
-	for v, info := range p.Versions {
+	for _, v := range slices.Sorted(maps.Keys(p.Versions)) {
 		stamp, ok := p.Time[v]
-		if !ok {
+		if !ok || string(stamp) == "null" {
 			continue
 		}
 		var t time.Time
@@ -72,8 +76,8 @@ func Decode(data []byte) (out []release.Release, published bool, err error) {
 		}
 		out = append(out, release.Release{
 			Version:    v,
-			Published:  t,
-			Deprecated: isDeprecated(info.Deprecated),
+			Published:  t.UTC(),
+			Deprecated: isDeprecated(p.Versions[v].Deprecated),
 			Prerelease: IsPrerelease(v),
 		})
 	}
