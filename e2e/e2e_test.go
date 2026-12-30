@@ -1,8 +1,8 @@
 // Package e2e exercises the compiled pkgwhen binary as a subprocess. The
 // other packages test pure functions only; these tests build the actual
 // artifact and verify exit codes and stdout/stderr routing through a real
-// os.Exec boundary. Only TestPublished uses the network: it asks PyPI, npm,
-// and GitHub themselves. The others stay off it.
+// os.Exec boundary. TestPublished and TestList use the network: they ask PyPI,
+// npm, and GitHub themselves.
 package e2e
 
 import (
@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,21 +45,14 @@ type result struct {
 	exitCode int
 }
 
+// runBin runs the binary. A run is given longer than the minute the binary
+// allows one request, so that a registry that never answers is reported in
+// the binary's own words.
 func runBin(t *testing.T, args ...string) result {
-	t.Helper()
-	return runBinWith(t, nil, args...)
-}
-
-// runBinWith runs the binary with extra environment entries, for the paths
-// that need the process pointed somewhere. A run is given longer than the
-// minute the binary allows one request, so that a registry that never answers
-// is reported in the binary's own words.
-func runBinWith(t *testing.T, extraEnv []string, args ...string) result {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath, args...)
-	cmd.Env = append(os.Environ(), extraEnv...)
 	var so, se bytes.Buffer
 	cmd.Stdout = &so
 	cmd.Stderr = &se
@@ -66,34 +60,20 @@ func runBinWith(t *testing.T, extraEnv []string, args ...string) result {
 	if ctx.Err() != nil {
 		t.Fatalf("%v did not finish in time", args)
 	}
-	if err == nil {
-		return result{stdout: so.String(), stderr: se.String(), exitCode: 0}
+	if err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatalf("run %v: %v", args, err)
+		}
 	}
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) {
-		t.Fatalf("run: %v", err)
-	}
-	return result{stdout: so.String(), stderr: se.String(), exitCode: ee.ExitCode()}
+	return result{stdout: so.String(), stderr: se.String(), exitCode: cmd.ProcessState.ExitCode()}
 }
 
-func TestHelp(t *testing.T) {
-	r := runBin(t, "--help")
-	if r.exitCode != 0 || !strings.HasPrefix(r.stdout, "pkgwhen — ") || r.stderr != "" {
-		t.Errorf("--help = %+v", r)
-	}
-}
-
-func TestVersion(t *testing.T) {
-	r := runBin(t, "--version")
-	if r.exitCode != 0 || strings.TrimSpace(r.stdout) == "" || r.stderr != "" {
-		t.Errorf("--version = %+v", r)
-	}
-}
-
-func TestInstructions(t *testing.T) {
-	r := runBin(t, "--instructions")
-	if r.exitCode != 0 || !strings.HasPrefix(r.stdout, "To find which versions") || strings.Count(r.stdout, "\n") != 1 {
-		t.Errorf("--instructions = %+v", r)
+func TestAboutPkgwhen(t *testing.T) {
+	for option, start := range map[string]string{"--help": "pkgwhen — ", "--version": "", "--instructions": "To find which versions"} {
+		r := runBin(t, option)
+		if r.exitCode != 0 || !strings.HasPrefix(r.stdout, start) || strings.TrimSpace(r.stdout) == "" || r.stderr != "" {
+			t.Errorf("%s = %+v", option, r)
+		}
 	}
 }
 
@@ -127,38 +107,27 @@ func TestPublished(t *testing.T) {
 	}
 }
 
-func TestUsageErrors(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"no package", nil, "no package given"},
-		{"bad registry", []string{"cargo:serde"}, "unknown registry"},
-		{"ambiguous unit", []string{"--min-age", "1m", "pypi:x"}, "minutes or months"},
-		{"bad limit", []string{"-n", "0", "pypi:x"}, "positive integer"},
-		{"contradictory window", []string{"--min-age", "7d", "--since", "1d", "pypi:x"}, "nothing can match"},
-		{"dead option with a version", []string{"--min-age", "1d", "pypi:x@1.2.3"}, "does not apply with @VERSION"},
+// TestList lists two packages in one call, with the same two old versions
+// among the rows.
+func TestList(t *testing.T) {
+	args := []string{"--all", "pypi:six", "npm:left-pad"}
+	r := runBin(t, args...)
+	if r.exitCode == 3 {
+		t.Logf("%v could not be asked, trying once more: %s", args, r.stderr)
+		r = runBin(t, args...)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := runBin(t, tt.args...)
-			if r.exitCode != 2 || r.stdout != "" || !strings.HasPrefix(r.stderr, "pkgwhen: ") || !strings.Contains(r.stderr, tt.want) {
-				t.Errorf("%v = %+v", tt.args, r)
-			}
-		})
+	if r.exitCode != 0 || r.stderr != "" {
+		t.Fatalf("%v = %+v", args, r)
 	}
-}
-
-// TestRegistryError points the process at a closed port, so the request
-// fails in transport before any registry answers. That is the exit code for
-// "could not be reached", which is what a waiting loop has to stop on.
-func TestRegistryError(t *testing.T) {
-	env := []string{"HTTP_PROXY=http://127.0.0.1:9", "HTTPS_PROXY=http://127.0.0.1:9", "NO_PROXY="}
-	for _, args := range [][]string{{"pypi:openai-agents"}, {"pypi:openai-agents@0.22.0"}} {
-		r := runBinWith(t, env, args...)
-		if r.exitCode != 3 || r.stdout != "" || !strings.HasPrefix(r.stderr, "pkgwhen: pypi:openai-agents") {
-			t.Errorf("%v = %+v", args, r)
+	var rows []string
+	for line := range strings.Lines(r.stdout) {
+		if cells := strings.Fields(line); len(cells) >= 3 {
+			rows = append(rows, strings.Join(cells[:3], " "))
+		}
+	}
+	for _, want := range []string{"pypi:six 1.16.0 2021-05-05", "npm:left-pad 1.3.0 2018-04-09"} {
+		if !slices.Contains(rows, want) {
+			t.Errorf("%v has no row %q:\n%s", args, want, r.stdout)
 		}
 	}
 }

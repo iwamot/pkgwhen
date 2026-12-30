@@ -90,26 +90,18 @@ func Unmarked(rs []Release) []Release {
 // with its marks. It returns "" when an unmarked version remains or nothing
 // was kept, since the window's own note covers that case.
 func UnmarkedNote(rs []Release, now time.Time) string {
-	var newest *Release
-	for i, r := range rs {
-		if len(r.Marks()) == 0 {
-			return ""
-		}
-		if newest == nil || r.Published.After(newest.Published) {
-			newest = &rs[i]
-		}
-	}
-	if newest == nil {
+	newest, ok := Latest(rs)
+	if !ok || len(Unmarked(rs)) > 0 {
 		return ""
 	}
-	return fmt.Sprintf("every version left is marked; newest is %s; drop --unmarked to see them", Describe(*newest, now))
+	return fmt.Sprintf("every version left is marked; newest is %s; drop --unmarked to see them", Describe(newest, now))
 }
 
 // Note explains an empty result to a caller who narrowed the list with a
 // window: which edge emptied it, and the nearest version that edge dropped.
 // It returns "" when versions remain or when no window was set, so a caller
-// can print whatever comes back and nothing otherwise. rs holds at least one
-// version: a registry that returned none is worded by NoVersions instead. A
+// can print whatever comes back and nothing otherwise. It is "" for an empty
+// rs too: the window did not empty that one, and NoVersions words it. A
 // window that can never match is not handled here either: the flags are
 // refused before a registry is read.
 //
@@ -120,17 +112,9 @@ func UnmarkedNote(rs []Release, now time.Time) string {
 // Since dropped, so saying only that none is older than MinAge would be
 // false.
 func Note(rs []Release, now time.Time, w Window) string {
-	if !w.MinAgeSet && !w.SinceSet {
+	nearest, ok := Latest(rs)
+	if !ok || len(Filter(rs, now, w)) > 0 {
 		return ""
-	}
-	var nearest *Release
-	for i, r := range rs {
-		if w.Keep(r, now) {
-			return ""
-		}
-		if nearest == nil || r.Published.After(nearest.Published) {
-			nearest = &rs[i]
-		}
 	}
 	tooNew := w.MinAgeSet && nearest.Published.After(now.Add(-w.MinAge))
 	var head string
@@ -146,7 +130,7 @@ func Note(rs []Release, now time.Time, w Window) string {
 	if tooNew {
 		label = "newest"
 	}
-	return fmt.Sprintf("%s; %s is %s", head, label, Describe(*nearest, now))
+	return fmt.Sprintf("%s; %s is %s", head, label, Describe(nearest, now))
 }
 
 // NoVersions explains a package the registry has with nothing to list, so
@@ -162,10 +146,10 @@ func NoVersions(registry string) string {
 	return "no versions with a publish date"
 }
 
-// Sort orders newest first. Versions published at the same instant are
+// Sorted returns rs newest first. Versions published at the same instant are
 // ordered by version string, descending, so the output is stable.
-func Sort(rs []Release) {
-	slices.SortStableFunc(rs, func(a, b Release) int {
+func Sorted(rs []Release) []Release {
+	return slices.SortedStableFunc(slices.Values(rs), func(a, b Release) int {
 		return cmp.Or(b.Published.Compare(a.Published), cmp.Compare(b.Version, a.Version))
 	})
 }
@@ -264,14 +248,9 @@ func cells(r Release, now time.Time) []string {
 }
 
 // align joins the cells of every row, each as wide as the longest in its
-// column.
+// column. A row may have fewer cells than another.
 func align(rows [][]string) string {
-	width := make([]int, len(rows[0]))
-	for _, row := range rows {
-		for i, cell := range row {
-			width[i] = max(width[i], len(cell))
-		}
-	}
+	width := widths(rows)
 	var b strings.Builder
 	for _, row := range rows {
 		var line strings.Builder
@@ -282,6 +261,20 @@ func align(rows [][]string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// widths are the lengths of the longest cell in each column of rows.
+func widths(rows [][]string) []int {
+	var width []int
+	for _, row := range rows {
+		for i, cell := range row {
+			if i == len(width) {
+				width = append(width, 0)
+			}
+			width[i] = max(width[i], len(cell))
+		}
+	}
+	return width
 }
 
 // Line renders one release on one line, with the full timestamp.

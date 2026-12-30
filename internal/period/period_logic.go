@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -23,7 +24,8 @@ func Parse(s string) (time.Duration, error) {
 	if len(s) < 2 {
 		return 0, fmt.Errorf("%q: want a count and a unit, such as 36h, 1d, or 2w", s)
 	}
-	digits, unit := s[:len(s)-1], s[len(s)-1:]
+	_, size := utf8.DecodeLastRuneInString(s)
+	digits, unit := s[:len(s)-size], s[len(s)-size:]
 	var per time.Duration
 	switch unit {
 	case "h":

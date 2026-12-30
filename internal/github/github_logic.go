@@ -6,10 +6,10 @@
 package github
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -57,6 +57,30 @@ func AlternateTag(v string) string {
 		return v[1:]
 	}
 	return "v" + v
+}
+
+// tagURLs are the endpoints to ask for tag, in order: as it is spelled, then
+// under its other spelling.
+func tagURLs(repo, tag string) []string {
+	return []string{TagURL(repo, tag), TagURL(repo, AlternateTag(tag))}
+}
+
+// HasToken reports whether what Token returned is a token.
+func HasToken(token string) bool { return token != "" }
+
+// tokenInEnv is the token in the environment: the value of GITHUB_TOKEN, else
+// that of GH_TOKEN, else "".
+func tokenInEnv(githubToken, ghToken string) string {
+	return cmp.Or(githubToken, ghToken)
+}
+
+// tokenOfGh is the token gh printed, or "" when it ended with err: gh is not
+// installed, or is not logged in.
+func tokenOfGh(printed string, err error) string {
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(printed)
 }
 
 // readPage turns the answer for one page of releases into releases. found is
@@ -122,7 +146,7 @@ func fromDoc(d doc) (release.Release, error) {
 	if err != nil {
 		return release.Release{}, fmt.Errorf("release %s: %w", d.TagName, err)
 	}
-	return release.Release{Version: d.TagName, Published: t, Prerelease: d.Prerelease}, nil
+	return release.Release{Version: d.TagName, Published: t.UTC(), Prerelease: d.Prerelease}, nil
 }
 
 // StatusError describes a response that is neither the document nor a 404.
@@ -134,13 +158,13 @@ func fromDoc(d doc) (release.Release, error) {
 // which GitHub refuses even for a public repository. With no token sent,
 // neither is about one, and both read as they do for any registry.
 func StatusError(resp fetch.Response, haveToken bool, now time.Time) error {
-	limited := resp.Status == http.StatusTooManyRequests ||
-		(resp.Status == http.StatusForbidden && (resp.RetryAfter != "" || resp.RateLimitRemaining == "0" || saysSecondaryLimit(resp.Body)))
+	limited := resp.Status == 429 ||
+		(resp.Status == 403 && (resp.RetryAfter != "" || resp.RateLimitRemaining == "0" || saysSecondaryLimit(resp.Body)))
 	if !limited {
 		switch {
-		case haveToken && resp.Status == http.StatusForbidden:
+		case haveToken && resp.Status == 403:
 			return errors.New("HTTP 403; the token may lack access to this repository")
-		case haveToken && resp.Status == http.StatusUnauthorized:
+		case haveToken && resp.Status == 401:
 			return errors.New("HTTP 401; the token is not valid or has expired; replace it")
 		}
 		return fetch.StatusError(resp, now)
