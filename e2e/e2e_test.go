@@ -107,10 +107,10 @@ func TestPublished(t *testing.T) {
 	}
 }
 
-// TestList lists two packages in one call, with the same two old versions
-// among the rows.
+// TestList lists a package of each registry in one call, with the same old
+// versions among the rows. The releases on GitHub take more than one page.
 func TestList(t *testing.T) {
-	args := []string{"--all", "pypi:six", "npm:left-pad"}
+	args := []string{"--all", "pypi:six", "npm:left-pad", "github-releases:cli/cli"}
 	r := runBin(t, args...)
 	if r.exitCode == 3 {
 		t.Logf("%v could not be asked, trying once more: %s", args, r.stderr)
@@ -125,7 +125,7 @@ func TestList(t *testing.T) {
 			rows = append(rows, strings.Join(cells[:3], " "))
 		}
 	}
-	for _, want := range []string{"pypi:six 1.16.0 2021-05-05", "npm:left-pad 1.3.0 2018-04-09"} {
+	for _, want := range []string{"pypi:six 1.16.0 2021-05-05", "npm:left-pad 1.3.0 2018-04-09", "github-releases:cli/cli v2.0.0 2021-08-24"} {
 		if !slices.Contains(rows, want) {
 			t.Errorf("%v has no row %q:\n%s", args, want, r.stdout)
 		}
